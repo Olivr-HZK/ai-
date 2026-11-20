@@ -257,61 +257,68 @@ class Runner:
         return '、'.join(f"{c['source_id']}={c.get('source_name') or '?'}（{c.get('source_gender') or '未知'}）" for c in cast)
 
     def map_portraits(self, cast, portraits, genders=None):
-        """双人/多人：文件名带 C1/C2 优先；否则按 AI 识别性别对应到同性别角色；对不上就拦下。"""
+        """多人：文件名 C1/C2 优先，其余按性别配对（同性别按顺序对应）。"""
         if len(cast) <= 1:
             return portraits
         by_id = {c['source_id'].upper(): c['source_id'] for c in cast}
         cast_gender = {c['source_id']: (genders or {}).get(c['source_id'], (c.get('source_gender') or '').lower())
                        for c in cast}
-        chosen, detected = {}, []
+        chosen, pending = {}, []
         for path in portraits:
-            name = path.name.upper()
-            match = re.search(r'\bC(\d+)', name)
-            if match and f'C{match.group(1)}' in by_id:
+            match = re.search(r'\bC(\d+)', path.name.upper())
+            if match and f'C{match.group(1)}' in by_id and by_id[f'C{match.group(1)}'] not in chosen.values():
                 chosen[path] = by_id[f'C{match.group(1)}']
-                continue
-            gender = detect_gender(path)
-            if not gender:
-                gender = ('male' if re.search(r'男|MALE', name) else 'female' if re.search(r'女|FEMALE', name) else '')
-            detected.append((path, gender))
-        used = set(chosen.values())
-        for path, gender in detected:
-            candidates = [sid for sid, g in cast_gender.items() if g == gender and sid not in used]
-            if gender and len(candidates) == 1:
-                chosen[path] = candidates[0]
-                used.add(candidates[0])
+            else:
+                pending.append(path)
+        rest_roles = [c['source_id'] for c in sorted(cast, key=lambda c: int(re.search(r'(\d+)', c['source_id']).group(1))
+                                                     if re.search(r'(\d+)', c['source_id']) else 99)
+                      if c['source_id'] not in chosen.values()]
+        if pending:
+            got = {}
+            for path in pending:
+                gender = detect_gender(path)
+                if not gender:
+                    name = path.name.upper()
+                    gender = 'male' if re.search(r'男|MALE', name) else 'female' if re.search(r'女|FEMALE', name) else ''
+                got.setdefault(gender, []).append(path)
+            want = {}
+            for sid in rest_roles:
+                want.setdefault(cast_gender.get(sid, ''), []).append(sid)
+            ok = all(len(got.get(g, [])) == len(want.get(g, [])) for g in set(got) | set(want))
+            if ok:
+                for gender, paths in got.items():
+                    for path, sid in zip(paths, want.get(gender, [])):
+                        chosen[path] = sid
         if len(chosen) == len(portraits) and len(set(chosen.values())) == len(cast):
             return [path for path, _ in sorted(chosen.items(), key=lambda kv: kv[1])]
-        def order(item):
-            digits = re.search(r'(\d+)', item['source_id'])
-            return int(digits.group(1)) if digits else 99
-
         zh = {'male': '男', 'female': '女', '': '未知'}
-        ordered = sorted(cast, key=order)
+        ordered = sorted(cast, key=lambda c: int(re.search(r'(\d+)', c['source_id']).group(1))
+                         if re.search(r'(\d+)', c['source_id']) else 99)
         roles = '、'.join(f"{c['source_id']}={c.get('source_name') or '?'}（{zh.get(cast_gender.get(c['source_id'], ''), '未知')}）"
                           for c in ordered)
         need = {}
         for c in ordered:
-            need[zh.get(cast_gender.get(c['source_id'], ''), '未知')] = need.get(zh.get(cast_gender.get(c['source_id'], ''), '未知'), 0) + 1
-        need_text = '、'.join(f'{k} {v} 张' for k, v in need.items())
-        pics = '、'.join(f'第{i}张 {path.name}（{zh.get(gender, "识别不出")}）'
-                         for i, (path, gender) in enumerate(detected, 1)) or '（全部按文件名指定）'
+            key = zh.get(cast_gender.get(c['source_id'], ''), '未知')
+            need[key] = need.get(key, 0) + 1
         have = {}
-        for _, gender in detected:
+        for path in portraits:
+            gender = detect_gender(path)
+            if not gender:
+                name = path.name.upper()
+                gender = 'male' if re.search(r'男|MALE', name) else 'female' if re.search(r'女|FEMALE', name) else ''
             key = zh.get(gender, '识别不出')
             have[key] = have.get(key, 0) + 1
-        have_text = '、'.join(f'{k} {v} 张' for k, v in have.items())
         tips = []
         for key, count in need.items():
             got = have.get(key, 0)
-            if key != '未知' and got < count:
-                tips.append(f'缺 {count - got} 张{key}性')
-            elif key != '未知' and got > count:
-                tips.append(f'{key}性多了 {got - count} 张')
-        extra = ('图片识别 ' + have_text + '；' + '，'.join(tips)) if tips else ('图片识别 ' + have_text)
+            if key != '未知' and got != count:
+                tips.append(f'{"缺" if got < count else "多了"} {abs(count - got)} 张{key}性')
         raise MultiPersonUnsupported(
-            f'参考图性别对不上，请人工处理。角色顺序：{roles}，需要 {need_text}；'
-            f'图片按上传顺序：{pics}' + (f'；{extra}' if extra else '') + '；改好后把「复刻状态」改成「继续执行」')
+            f'参考图性别对不上，请人工处理。角色顺序：{roles}，需要 '
+            + '、'.join(f'{k} {v} 张' for k, v in need.items())
+            + '；图片识别 ' + '、'.join(f'{k} {v} 张' for k, v in have.items())
+            + (('；' + '，'.join(tips)) if tips else '')
+            + '；改好后把「复刻状态」改成「继续执行」')
 
     def save_result(self, tag, video_sha, ports_sha, job_id, files):
         path = self.dir / 'finals' / f'{tag}.json'
