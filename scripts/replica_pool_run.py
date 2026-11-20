@@ -445,6 +445,19 @@ class Runner:
             self.save_job(key, cache)
             return job, out, story_end, src_lang, extra
 
+    def cta_for(self, lang):
+        from ua_workflows.replica_studio_api import BASE_URL
+        rows = self.api.session.get(BASE_URL + '/api/assembly-assets', timeout=(15, 45)).json()
+        want = f'builtin_cta_{lang}_cta' if lang else 'builtin_cta_cta'
+        asset = next((a for a in rows if a['id'] == want), None) or next(a for a in rows if a['id'] == 'builtin_cta_cta')
+        dest = self.dir / 'cta' / (asset['id'] + '.mp4')
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if not dest.exists():
+            resp = self.api.session.get(BASE_URL + asset['url'], timeout=(15, 120))
+            resp.raise_for_status()
+            dest.write_bytes(resp.content)
+        return dest, asset.get('language') or 'en'
+
     def assemble(self, segment: Path, second: Path, tag, second_start=None):
         import subprocess as sp
         final = self.dir / 'finals' / f'{tag}.mp4'
@@ -678,7 +691,9 @@ def main():
                 runner.put(POOL, row['record_id'], {'复刻状态': '失败', '执行说明': f'平台拒绝生成：{e}'[:900]})
                 runner.notify(row['fields'], f'【换人失败】{text(row["fields"].get("需求名称"))}\n平台拒绝生成：{str(e)[:200]}')
         except Exception as e:
+            import traceback
             print('  失败', e)
+            traceback.print_exc()
             if not a.plan:
                 runner.put(POOL, row['record_id'], {'复刻状态': '需人工处理',
                                                     '执行说明': str(e)[:800] + '；处理后把「复刻状态」改成「继续执行」'})
