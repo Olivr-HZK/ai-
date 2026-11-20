@@ -93,9 +93,9 @@ def task_text(target, run_dir, scope):
    依次选择{preset_labels}；每组应用预设后均重设网站开始/结束日期为{target}，选择最新创意。禁用扩展，先保存地址，再统一下载。
 2. {command}
    prepare只登记原包及scope，不表示媒体或内容审核通过。逐卡核对原报告、元数据与媒体对应；失败单列，重投只认明确标签。外链无法解析无需追补；CDN404与外链失败分开记录。
-3. 全部已下载非重投视频/图片先检查原文件显示尺寸及SHA256，计入图片EXIF和视频旋转/SAR；横屏排除、尺寸未知暂缓。只对通过项做同App/系统CLIP0.9日内去重、前7自然日去重；缺历史和身份留账。生成标准化media-index.json后使用pre-review入口，沿用scope固定的尺寸规则；完整视频解码、六帧及内容审核只处理后续合格队列。
+3. 全部已下载非重投视频/图片先检查原文件显示尺寸及SHA256，计入图片EXIF和视频旋转/SAR；横屏排除、尺寸未知暂缓。只对通过项做已核实同产品双端合并CLIP0.9日内去重、前7自然日去重；缺历史和身份留账。生成标准化media-index.json后使用pre-review入口，沿用scope固定的尺寸规则；完整视频解码、六帧及内容审核只处理后续合格队列。
 4. 对固定剩余队列按产品实际查看一套六帧/全部原图，同时审核男性有意义展示、女频恋爱/陪伴关联、无真人主持式推广口播、风格与广告模板。存疑不纳入。
-   对照{previous}同产品/系统完整已确认模板库。新scope固定飞书备用来源时，按content-review.md补取缺失原件或查找前日表内候选。确认同模板剔除当天项，覆盖不全且无同模板匹配仍待核。不能用CLIP或旧试算冒充模板/内容审核。
+   对照{previous}同产品双端完整已确认模板库。新scope固定飞书备用来源时，按content-review.md补取缺失原件或查找前日表内候选。确认同模板剔除当天项，覆盖不全且无同模板匹配仍待核。不能用CLIP或旧试算冒充模板/内容审核。
 5. 合格同模板组仅留最高展示估值者，全部合格项排序，不截前100/前10%。依据实际主要画面文案及完整音轨识别给每项一个主语言，保留证据。
 6. 审核覆盖及语言证据完成后，按唯一键上传原附件到既有竞品素材字段，核对字段/token/名称/精确大小，保护历史/手动记录。没有审核结果不写表；脚本不会替代这一步认证。
 7. 原素材独立核验入表后结束本次流程，保存本批record_ids、源SHA256和视频/图片待复刻清单，状态记awaiting_manual_trigger；不自动上传Replica或调用图片生成。
@@ -168,6 +168,8 @@ def main(argv=None):
     scope = load(run_dir / 'scope.json'); handoff = load(run_dir / 'handoff.json')
     if scope.get('target_date') != a.date or handoff.get('status') != 'PACKAGE_RECEIVED':
         raise ValueError('尚未登记匹配目标日原包')
+    if scope['processing_policy'].get('identity_scope') == 'verified_product_across_os' and not scope.get('cross_platform_product_mapping'):
+        raise ValueError('New cross-platform policy requires the product mapping frozen in scope')
     from .social_chat_plugin_review_plan import prepare_queue
     result = prepare_queue(a.date, a.media_index, a.embedding_cache, run_dir / 'pre-review/plan.json',
                            scope['processing_policy'], a.history_vector_pack,

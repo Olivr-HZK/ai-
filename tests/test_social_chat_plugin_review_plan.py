@@ -9,7 +9,7 @@ import zipfile
 
 import pytest
 
-from ua_workflows.social_chat_plugin_review_plan import POLICY, LEGACY_POLICY, plan, prepare_queue
+from ua_workflows.social_chat_plugin_review_plan import POLICY, V2_POLICY, LEGACY_POLICY, plan, prepare_queue
 
 
 def vector(angle):
@@ -155,7 +155,7 @@ def test_verified_product_merges_ios_android_in_intraday_and_crossday():
     assert covered['decisions']['ios']['status'] == 'intraday_removed'
     assert covered['decisions']['android']['status'] == 'crossday_removed'
     assert covered['review_queue'] == []
-    old = plan('2026-10-25', records, vectors)
+    old = plan('2026-10-25', records, vectors, V2_POLICY)
     # Without the mapping the Android variant is treated as a brand-new item.
     assert {r['id'] for r in old['review_queue']} == {'android'}
 
@@ -172,7 +172,40 @@ def test_cross_platform_template_representative_keeps_single_row():
     from ua_workflows.social_chat_template_history import representatives
     rows = [{'id': 'ios', 'ad_id': '1', 'product': 'Tizz', 'os': 'iOS', 'template_key': 't', 'estimate_number': 10},
             {'id': 'android', 'ad_id': '2', 'product': 'Tizz', 'os': 'Android', 'template_key': 't', 'estimate_number': 20}]
-    merged, removed = representatives(rows, cross_platform=True)
+    merged, removed = representatives(rows)
     assert [r['id'] for r in merged] == ['android'] and removed == {'ios': 'android'}
-    split, _ = representatives(rows)
+    split, _ = representatives(rows, scope={})
     assert len(split) == 2
+
+
+def test_verified_product_dedupes_ios_android_and_preserves_other_products():
+    mapping = {'version':'report-product-aliases-v1', 'products':[
+        {'name':'Product A', 'aliases':['A Android', 'A iOS', 'pkg.a', '123']},
+        {'name':'Product B', 'aliases':['B iOS', '456']},
+    ]}
+    records = [row('android', app='A Android', app_id='pkg.a', value=200),
+               row('ios', app='A iOS', app_id='123', os='iOS'),
+               row('other', app='B iOS', app_id='456', os='iOS')]
+    result = plan('2026-10-25', records, {r['id']:vector(0) for r in records}, product_mapping=mapping)
+    assert result['decisions']['ios']['representative'] == 'android'
+    assert {r['id'] for r in result['review_queue']} == {'android', 'other'}
+    assert result['review_queue'][0]['os'] in ('iOS', 'Android')
+    old = plan('2026-10-25', records, {r['id']:vector(0) for r in records}, LEGACY_POLICY, mapping)
+    assert len(old['review_queue']) == 2
+
+
+def test_verified_product_crossday_and_identity_conflict():
+    mapping = {'version':'report-product-aliases-v1', 'products':[
+        {'name':'A', 'aliases':['A ios', 'A android', '1', 'pkg.a']},
+        {'name':'B', 'aliases':['B ios', '2']},
+    ]}
+    records = [row('today', app='A ios', app_id='1', os='iOS'),
+               row('history', day='2026-10-24', app='A android', app_id='pkg.a')]
+    result = plan('2026-10-25', records, {r['id']:vector(0) for r in records}, product_mapping=mapping)
+    assert result['decisions']['today']['historical_match'] == 'history'
+    with pytest.raises(ValueError, match='conflict'):
+        plan('2026-10-25', [row('bad', app='A ios', app_id='2')], {'bad':vector(0)}, product_mapping=mapping)
+    unknown = [row('u1', app='Unknown', app_id='unregistered'),
+               row('u2', app='Unknown', app_id='unregistered', os='iOS')]
+    result = plan('2026-10-25', unknown, {r['id']:vector(0) for r in unknown}, product_mapping=mapping)
+    assert len(result['review_queue']) == 2

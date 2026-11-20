@@ -13,10 +13,12 @@ class WorkflowEntryTests(unittest.TestCase):
         from PIL import Image
         from ua_workflows.social_chat_media_orientation import POLICY
         from ua_workflows.social_chat_plugin_review_plan import POLICY as PROCESSING
+        from ua_workflows.social_chat_product_identity import load_default_mapping
         with tempfile.TemporaryDirectory() as tmp,contextlib.redirect_stdout(io.StringIO()):
             root=Path(tmp);media=root/'wide.png';Image.new('RGB',(24,16)).save(media)
             index=root/'index.json';index.write_text(json.dumps([{'id':'wide','kind':'图片','day':'2026-11-02','sources':[{'path':str(media),'sha256':workflow.sha(media)}]}]))
-            (root/'scope.json').write_text(json.dumps({'target_date':'2026-11-02','processing_policy':PROCESSING,'media_orientation_policy':POLICY}))
+            (root/'scope.json').write_text(json.dumps({'target_date':'2026-11-02','processing_policy':PROCESSING,'media_orientation_policy':POLICY,
+                                                     'cross_platform_product_mapping':load_default_mapping()}))
             (root/'handoff.json').write_text(json.dumps({'status':'PACKAGE_RECEIVED'}))
             self.assertEqual(workflow.main(['pre-review','--date','2026-11-02','--run-dir',tmp,'--media-index',str(index),'--embedding-cache',str(root/'absent-cache')]),0)
             result=json.loads((root/'pre-review/plan.json').read_text())
@@ -83,3 +85,38 @@ class WorkflowEntryTests(unittest.TestCase):
             with self.assertRaises(ValueError):workflow.main(['pre-review','--date','2026-11-02','--run-dir',tmp,'--media-index','/test/index.json','--embedding-cache','/test/cache'])
 
 if __name__=='__main__':unittest.main()
+
+
+def test_real_pre_review_and_template_selection_share_frozen_product_mapping(tmp_path):
+    from PIL import Image
+    from ua_workflows import social_chat_browser_daily as daily
+    from ua_workflows.social_chat_template_history import representatives
+    run = tmp_path / 'run'
+    daily.prepare('2026-11-09', run, daily.load(daily.CONFIG))
+    scope = daily.load(run / 'scope.json')
+    scope['cross_platform_product_mapping'] = {'version':'report-product-aliases-v1', 'products':[
+        {'name':'Frozen product', 'aliases':['Frozen iOS', 'Frozen Android', '1', 'pkg.frozen']}]}
+    daily.save(run / 'scope.json', scope)
+    daily.save(run / 'handoff.json', {'status':'PACKAGE_RECEIVED'})
+    cache = tmp_path / 'cache'; cache.mkdir()
+    rows = []
+    for i, (os_name, app, app_id, color) in enumerate([
+            ('iOS','Frozen iOS','1','red'), ('Android','Frozen Android','pkg.frozen','blue')]):
+        path = tmp_path / (os_name + '.png'); Image.new('RGB', (16,24), color).save(path)
+        source = {'path':str(path), 'sha256':workflow.sha(path)}
+        vector = [0.0] * 512; vector[i] = 1.0
+        daily.save(cache / (source['sha256'] + '.json'),
+                   {'image_sha256':source['sha256'], 'model_fingerprint':'fixed-test-model', 'vector':vector})
+        rows.append({'id':os_name, 'ad_id':os_name, 'app':app, 'app_id':app_id, 'os':os_name,
+                     'day':'2026-11-09', 'kind':'图片', 'value':100+i, 'proxy':source, 'sources':[source]})
+    index = tmp_path / 'index.json'; daily.save(index, rows)
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert workflow.main(['pre-review','--date','2026-11-09','--run-dir',str(run),
+                              '--media-index',str(index),'--embedding-cache',str(cache)]) == 0
+    queue = daily.load(run / 'pre-review/plan.json')['review_queue']
+    assert len(queue) == 2 and {r['group'] for r in queue} == {'product|Frozen product'}
+    # Different covers survive CLIP. A separately confirmed shared script still
+    # yields one template representative through the same frozen batch identity.
+    reviewed = [dict(r, template_key='visually-confirmed-script', estimate_number=r['value']) for r in queue]
+    kept, removed = representatives(reviewed, scope=scope)
+    assert [r['id'] for r in kept] == ['Android'] and removed == {'iOS':'Android'}

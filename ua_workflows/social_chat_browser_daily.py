@@ -555,6 +555,8 @@ def main():
             if scope.get('collection_mode') != 'plugin-handoff-v1' or not scope.get('processing_policy'):
                 raise ValueError('Use a new dedupe-first handoff directory; historical scopes are not migrated')
             validate_policy(scope['processing_policy'])
+            if scope['processing_policy'].get('identity_scope') == 'verified_product_across_os' and not scope.get('cross_platform_product_mapping'):
+                raise ValueError('New cross-platform policy requires the product mapping frozen in scope')
             if load(run_dir / 'handoff.json')['status'] != 'PACKAGE_RECEIVED':
                 raise ValueError('Receive the original plugin ZIP before pre-review')
             if not args.media_index or not args.embedding_cache or args.apply:

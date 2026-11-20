@@ -17,7 +17,7 @@ LEGACY_POLICY = {
     'frame_fractions': [0.03, 0.15, 0.30, 0.50, 0.70, 0.90],
     'reuse_bound_evidence': True, 'template_uncertain': 'not_admitted',
 }
-POLICY = {
+V2_POLICY = {
     **LEGACY_POLICY,
     'version': 'dedupe-first-joint-review-v2',
     'order': ['package_ledger', 'plugin_relaunch_labels', 'intraday_dedupe', 'crossday_7d_dedupe',
@@ -28,8 +28,11 @@ POLICY = {
 }
 
 
+POLICY = {**V2_POLICY, 'version': 'dedupe-first-joint-review-v3',
+          'identity_scope': 'verified_product_across_os'}
+
 def validate_policy(policy):
-    if policy != POLICY and policy != LEGACY_POLICY:
+    if policy not in (POLICY, V2_POLICY, LEGACY_POLICY):
         raise ValueError('Unsupported pinned processing policy')
     return policy
 
@@ -48,15 +51,14 @@ def sha(path):
 
 
 def group(row, product_mapping=None):
-    """Identity key: one verified product across stores, else the original OS+name."""
     name = ' '.join(html.unescape(row.get('app') or '').split())
     os_name = row.get('os')
     if not name or name.startswith('未观察到') or os_name not in ('iOS', 'Android'):
         raise ValueError('Missing/ambiguous App identity: ' + row['id'])
-    if product_mapping:
+    if product_mapping is not None:
         from ua_workflows.social_chat_product_identity import product_for
-        product = product_for(name, row.get('app_id') or '', product_mapping)
-        if product:
+        product = product_for(name, row.get('app_id', ''), product_mapping)
+        if product is not None:
             return 'product|' + product
     return os_name + '|' + name
 
@@ -92,12 +94,11 @@ def _components(rows, vectors, threshold):
 
 
 def plan(target, records, vectors, policy=None, product_mapping=None):
-    """Inputs are ledger-checked local media; existing content decisions are ignored.
-
-    ``product_mapping`` merges verified iOS/Android identities for intraday and
-    cross-day cover dedupe; without it the original OS+name grouping applies.
-    """
+    """Inputs are ledger-checked local media; existing content decisions are ignored."""
     policy = validate_policy(policy or POLICY)
+    if policy == POLICY and product_mapping is None:
+        from ua_workflows.social_chat_product_identity import load_default_mapping
+        product_mapping = load_default_mapping()
     today_date = date.fromisoformat(target)
     ids = [r['id'] for r in records]
     if len(ids) != len(set(ids)):
@@ -170,8 +171,11 @@ def plan(target, records, vectors, policy=None, product_mapping=None):
             'review_certified': False}
 
 
-def prepare_queue(target, index, cache, output, policy=None, history_vector_pack=None, orientation_policy=None,
-                  product_mapping=None):
+def prepare_queue(target, index, cache, output, policy=None, history_vector_pack=None, orientation_policy=None, product_mapping=None):
+    policy = validate_policy(policy or POLICY)
+    if policy == POLICY and product_mapping is None:
+        from ua_workflows.social_chat_product_identity import load_default_mapping
+        product_mapping = load_default_mapping()
     index, cache, output = Path(index), Path(cache), Path(output)
     document = json.loads(index.read_text())
     records = document if isinstance(document, list) else document['records']

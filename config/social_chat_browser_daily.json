@@ -5,7 +5,7 @@
   "replication_trigger": "manual",
   "plugin_handoff": {
     "mode": "manual_zip",
-    "processing_policy_version": "dedupe-first-joint-review-v2",
+    "processing_policy_version": "dedupe-first-joint-review-v3",
     "content_review_policy": {
       "version": "male-display-female-oriented-no-real-person-v2",
       "male_display": "required",
@@ -20,17 +20,17 @@
     "auto_retry_downloads": false,
     "collection_complete_21_apps": false,
     "previous_day_template_dedupe": {
-      "version": "previous-day-template-baseline-v2",
+      "version": "previous-day-delivered-cross-platform-v4",
       "history_days": 1,
-      "identity_scope": "same_product_and_os",
+      "identity_scope": "verified_product_across_os",
       "method": "bound_visual_evidence",
-      "history_input": "all_confirmed_reviewed_templates",
+      "history_input": "independently_verified_delivered_originals",
       "duplicate": "exclude_current",
       "uncertain": "not_admitted",
-      "missing_history": "pending_not_zero",
+      "missing_history": "verified_empty_delivery_is_new_baseline",
       "verified_empty_history": "new_baseline_then_intraday_template_dedupe",
       "history_error": "pending_not_zero",
-      "template_confirmation_independent_of_final_selection": true
+      "template_confirmation_independent_of_final_selection": false
     },
     "template_identity_mapping": "config/social_chat_template_identities.json",
     "image_replication_after_ingestion": {
