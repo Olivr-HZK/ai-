@@ -272,68 +272,48 @@ class Runner:
         return '、'.join(f"{c['source_id']}={c.get('source_name') or '?'}（{c.get('source_gender') or '未知'}）" for c in cast)
 
     def map_portraits(self, cast, portraits, genders=None):
-        """多人：文件名 C1/C2 优先，其余按性别配对（同性别按顺序对应）。"""
-        if len(cast) <= 1:
-            return portraits
-        by_id = {c['source_id'].upper(): c['source_id'] for c in cast}
-        cast_gender = {c['source_id']: (genders or {}).get(c['source_id'], (c.get('source_gender') or '').lower())
-                       for c in cast}
-        chosen, pending = {}, []
+        """多人：按角色顺序逐位核对参考图性别，顺序不对直接打回，不做自动重排。"""
+        if not cast:
+            return {}
+        if len(cast) == 1:
+            return {cast[0]['source_id']: portraits[0]}
+        zh = {'male': '男', 'female': '女', '': '识别不出'}
+
+        def num(item):
+            found = re.search(r'(\d+)', item['source_id'])
+            return int(found.group(1)) if found else 99
+
+        ordered = sorted(cast, key=num)
+        ids = {c['source_id'] for c in ordered}
+        if len(portraits) != len(ordered):
+            raise MultiPersonUnsupported(
+                f'视频识别出 {len(ordered)} 个角色，需要 {len(ordered)} 张参考图（当前 {len(portraits)} 张），请补齐后改成「继续执行」')
+        # 文件名里带 C1/C2 时，先按它定位；否则按上传顺序
+        named = {}
         for path in portraits:
-            match = re.search(r'\bC(\d+)', path.name.upper())
-            if match and f'C{match.group(1)}' in by_id and by_id[f'C{match.group(1)}'] not in chosen.values():
-                chosen[path] = by_id[f'C{match.group(1)}']
-            else:
-                pending.append(path)
-        rest_roles = [c['source_id'] for c in sorted(cast, key=lambda c: int(re.search(r'(\d+)', c['source_id']).group(1))
-                                                     if re.search(r'(\d+)', c['source_id']) else 99)
-                      if c['source_id'] not in chosen.values()]
-        if pending:
-            got = {}
-            for path in pending:
-                gender = detect_gender(path)
-                if not gender:
-                    name = path.name.upper()
-                    gender = 'male' if re.search(r'男|MALE', name) else 'female' if re.search(r'女|FEMALE', name) else ''
-                got.setdefault(gender, []).append(path)
-            want = {}
-            for sid in rest_roles:
-                want.setdefault(cast_gender.get(sid, ''), []).append(sid)
-            ok = all(len(got.get(g, [])) == len(want.get(g, [])) for g in set(got) | set(want))
-            if ok:
-                for gender, paths in got.items():
-                    for path, sid in zip(paths, want.get(gender, [])):
-                        chosen[path] = sid
-        if len(chosen) == len(portraits) and len(set(chosen.values())) == len(cast):
-            return [path for path, _ in sorted(chosen.items(), key=lambda kv: kv[1])]
-        zh = {'male': '男', 'female': '女', '': '未知'}
-        ordered = sorted(cast, key=lambda c: int(re.search(r'(\d+)', c['source_id']).group(1))
-                         if re.search(r'(\d+)', c['source_id']) else 99)
-        roles = '、'.join(f"{c['source_id']}={c.get('source_name') or '?'}（{zh.get(cast_gender.get(c['source_id'], ''), '未知')}）"
-                          for c in ordered)
-        need = {}
-        for c in ordered:
-            key = zh.get(cast_gender.get(c['source_id'], ''), '未知')
-            need[key] = need.get(key, 0) + 1
-        have = {}
-        for path in portraits:
-            gender = detect_gender(path)
-            if not gender:
-                name = path.name.upper()
-                gender = 'male' if re.search(r'男|MALE', name) else 'female' if re.search(r'女|FEMALE', name) else ''
-            key = zh.get(gender, '识别不出')
-            have[key] = have.get(key, 0) + 1
-        tips = []
-        for key, count in need.items():
-            got = have.get(key, 0)
-            if key != '未知' and got != count:
-                tips.append(f'{"缺" if got < count else "多了"} {abs(count - got)} 张{key}性')
-        raise MultiPersonUnsupported(
-            f'参考图性别对不上，请人工处理。角色顺序：{roles}，需要 '
-            + '、'.join(f'{k} {v} 张' for k, v in need.items())
-            + '；图片识别 ' + '、'.join(f'{k} {v} 张' for k, v in have.items())
-            + (('；' + '，'.join(tips)) if tips else '')
-            + '；改好后把「复刻状态」改成「继续执行」')
+            found = re.search(r'\bC(\d+)', path.name.upper())
+            if found and f'C{found.group(1)}' in ids:
+                named[f'C{found.group(1)}'] = path
+        order = [named[c['source_id']] for c in ordered] if len(named) == len(ordered) else list(portraits)
+
+        bad = []
+        for i, (path, person) in enumerate(zip(order, ordered), 1):
+            want = (genders or {}).get(person['source_id']) or (person.get('source_gender') or '').lower()
+            got = detect_gender(path)
+            if not got:
+                upper = path.name.upper()
+                got = 'male' if re.search(r'男|MALE', upper) else 'female' if re.search(r'女|FEMALE', upper) else ''
+            if want and got and want != got:
+                bad.append(f'第{i}张 {path.name}（{zh.get(got)}）≠ {person["source_id"]} {person.get("source_name") or ""}（{zh.get(want)}）')
+            elif not got:
+                bad.append(f'第{i}张 {path.name}（识别不出性别）↔ {person["source_id"]}（{zh.get(want)}）')
+        if bad:
+            expect = '、'.join(f'第{i}张={c["source_id"]} {zh.get((genders or {}).get(c["source_id"], ""), "未知")}'
+                               for i, c in enumerate(ordered, 1))
+            raise MultiPersonUnsupported(
+                '参考图顺序和角色性别对不上，请人工处理：' + '；'.join(bad)
+                + f'。按角色顺序应为：{expect}；调整或重命名成 C1_xxx 后改成「继续执行」')
+        return {c['source_id']: path for c, path in zip(ordered, order)}
 
     def save_result(self, tag, video_sha, ports_sha, job_id, files):
         path = self.dir / 'finals' / f'{tag}.json'
@@ -458,11 +438,14 @@ class Runner:
                 raise RuntimeError(f'视频识别出 {len(cast)} 个角色，需要 {len(cast)} 张参考图（当前 {len(portraits)} 张）')
             genders = {person.get('source_id'): (person.get('source_gender') or '').lower()
                        for person in (self.api.job(job).get('cast_members') or [])}
-            portraits = self.map_portraits(cast, portraits, genders)
+            mapping = self.map_portraits(cast, portraits, genders)
             own = self.dir / 'ck' / f'{tag}.json'
             own.parent.mkdir(parents=True, exist_ok=True)
-            for person, portrait in zip(cast, portraits):
+            for person in cast:
                 source_id = person['source_id']
+                portrait = mapping.get(source_id)
+                if portrait is None:
+                    raise RuntimeError(f'{source_id} 没有对应的参考图')
                 try:
                     self.cli('portrait', job, str(portrait), '--source-id', source_id, '--replace', checkpoint=own)
                 except RuntimeError as error:
