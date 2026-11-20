@@ -282,10 +282,36 @@ class Runner:
                 used.add(candidates[0])
         if len(chosen) == len(portraits) and len(set(chosen.values())) == len(cast):
             return [path for path, _ in sorted(chosen.items(), key=lambda kv: kv[1])]
-        names = '、'.join(f"{c['source_id']}={c.get('source_name') or '?'}（{cast_gender.get(c['source_id']) or '未知'}）" for c in cast)
-        seen = '、'.join(f'{path.name}→{gender or "识别不出"}' for path, gender in detected) or '（全部按文件名指定）'
+        def order(item):
+            digits = re.search(r'(\d+)', item['source_id'])
+            return int(digits.group(1)) if digits else 99
+
+        zh = {'male': '男', 'female': '女', '': '未知'}
+        ordered = sorted(cast, key=order)
+        roles = '、'.join(f"{c['source_id']}={c.get('source_name') or '?'}（{zh.get(cast_gender.get(c['source_id'], ''), '未知')}）"
+                          for c in ordered)
+        need = {}
+        for c in ordered:
+            need[zh.get(cast_gender.get(c['source_id'], ''), '未知')] = need.get(zh.get(cast_gender.get(c['source_id'], ''), '未知'), 0) + 1
+        need_text = '、'.join(f'{k} {v} 张' for k, v in need.items())
+        pics = '、'.join(f'第{i}张 {path.name}（{zh.get(gender, "识别不出")}）'
+                         for i, (path, gender) in enumerate(detected, 1)) or '（全部按文件名指定）'
+        have = {}
+        for _, gender in detected:
+            key = zh.get(gender, '识别不出')
+            have[key] = have.get(key, 0) + 1
+        have_text = '、'.join(f'{k} {v} 张' for k, v in have.items())
+        tips = []
+        for key, count in need.items():
+            got = have.get(key, 0)
+            if key != '未知' and got < count:
+                tips.append(f'缺 {count - got} 张{key}性')
+            elif key != '未知' and got > count:
+                tips.append(f'{key}性多了 {got - count} 张')
+        extra = ('图片识别 ' + have_text + '；' + '，'.join(tips)) if tips else ('图片识别 ' + have_text)
         raise MultiPersonUnsupported(
-            f'参考图性别对不上，请人工处理：角色 {names}；图片 {seen}')
+            f'参考图性别对不上，请人工处理。角色顺序：{roles}，需要 {need_text}；'
+            f'图片按上传顺序：{pics}' + (f'；{extra}' if extra else '') + '；改好后把「复刻状态」改成「继续执行」')
 
     def save_result(self, tag, video_sha, ports_sha, job_id, files):
         path = self.dir / 'finals' / f'{tag}.json'
