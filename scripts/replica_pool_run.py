@@ -74,6 +74,21 @@ class MultiPersonUnsupported(RuntimeError):
     """多人素材暂不支持：等参考图顺序映射做好后再开放。"""
 
 
+PLATFORM_REASONS = [
+    ('sensitive information', '参考图含敏感内容被平台拒绝，请更换参考图后重试'),
+    ('copyright restrictions', '输出音频可能涉及版权限制，请更换素材或处理音频'),
+    ('copyright', '可能涉及版权限制，请更换素材'),
+]
+
+
+def platform_reason(text):
+    low = (text or '').lower()
+    for key, zh in PLATFORM_REASONS:
+        if key in low:
+            return zh
+    return ''
+
+
 class PlatformRejected(RuntimeError):
     """平台明确拒绝/生成失败：直接判失败，不自动重试。"""
 
@@ -401,7 +416,12 @@ class Runner:
             if job:
                 state = self.api.job(job)
                 if state.get('status') in {'error', 'interrupted'}:
-                    raise PlatformRejected(str(state.get('error') or state.get('message') or '任务失败')[:250])
+                    raw = str(state.get('error') or state.get('message') or '任务失败')
+                    # 任务已失败：清掉缓存，下次重新建任务，而不是一直撞同一个错误
+                    cache_path = self.dir / 'jobs' / f'{key}.json'
+                    cache_path.unlink(missing_ok=True)
+                    hint = platform_reason(raw)
+                    raise PlatformRejected((hint + '；' if hint else '') + raw[:200])
                 # 片段里已经有人物的视频，就一定要 force_new 重新生成，不能捡别人的结果
                 force = any(bool(seg.get('video_file')) for seg in (state.get('segments') or []))
             if not job:
@@ -459,7 +479,9 @@ class Runner:
             except RuntimeError as error:
                 state = self.api.job(job)
                 if state.get('status') in {'error', 'interrupted'}:
-                    raise PlatformRejected(str(state.get('error') or state.get('message') or error)[:250])
+                    raw = str(state.get('error') or state.get('message') or error)
+                    hint = platform_reason(raw)
+                    raise PlatformRejected((hint + '；' if hint else '') + raw[:200])
                 raise
             state = self.api.job(job)
             seg = (state.get('segments') or [])[0]
