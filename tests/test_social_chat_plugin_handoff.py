@@ -191,7 +191,8 @@ def test_new_scope_pins_previous_calendar_day_template_review(tmp_path, target, 
     assert scope['previous_day_template_dedupe']['duplicate'] == 'exclude_current'
     task = (tmp_path / 'handoff-task.md').read_text()
     assert previous in task and '不能用封面向量' in task
-    assert '建立当天新基线' in task and '身份冲突才pending' in task and '即使当天估值更高' in task
+    assert '建立当天新基线' in task and '入表回执不可验证' in task and '不因估值高替换历史' in task
+    assert 'load_delivered_history' in task and '已核实同产品双端合并' in task
     receipt = daily.load(tmp_path / 'handoff.json')
     assert receipt['review_status'] == 'not_certified_by_intake'
     original = [(tmp_path / name).read_bytes() for name in ['scope.json', 'handoff.json', 'handoff-task.md']]
@@ -229,3 +230,18 @@ def test_default_handoff_has_no_automatic_replication(tmp_path):
     scope = daily.load(tmp_path / 'scope.json')
     assert scope['replication_trigger'] == 'manual'
     assert 'image_replication_after_ingestion' not in scope
+
+
+def test_cross_platform_mapping_is_frozen_into_new_scope(tmp_path):
+    from ua_workflows import social_chat_browser_daily as daily
+    config = daily.load(daily.CONFIG)
+    config['plugin_handoff']['cross_platform_merge'] = {'enabled': True}
+    daily.prepare('2026-11-09', tmp_path / 'on', config)
+    scope = daily.load(tmp_path / 'on' / 'scope.json')
+    assert scope['cross_platform_product_mapping']['version'] == 'report-product-aliases-v1'
+    assert any(p['name'] == 'Tizz' for p in scope['cross_platform_product_mapping']['products'])
+    config['plugin_handoff']['cross_platform_merge'] = {'enabled': False}
+    daily.prepare('2026-11-09', tmp_path / 'off', config)
+    # The new processing/template policy requires the frozen mapping even if an
+    # old optional-cover flag remains in an edited config.
+    assert daily.load(tmp_path / 'off' / 'scope.json')['cross_platform_product_mapping'] == scope['cross_platform_product_mapping']
