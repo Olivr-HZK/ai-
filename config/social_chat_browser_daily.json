@@ -5,7 +5,7 @@
   "replication_trigger": "manual",
   "plugin_handoff": {
     "mode": "manual_zip",
-    "processing_policy_version": "dedupe-first-joint-review-v2",
+    "processing_policy_version": "dedupe-first-joint-review-v3",
     "content_review_policy": {
       "version": "male-display-female-oriented-no-real-person-v2",
       "male_display": "required",
@@ -20,9 +20,9 @@
     "auto_retry_downloads": false,
     "collection_complete_21_apps": false,
     "previous_day_template_dedupe": {
-      "version": "previous-day-template-baseline-v2",
+      "version": "previous-day-template-cross-platform-v3",
       "history_days": 1,
-      "identity_scope": "same_product_and_os",
+      "identity_scope": "verified_product_across_os",
       "method": "bound_visual_evidence",
       "history_input": "all_confirmed_reviewed_templates",
       "duplicate": "exclude_current",

@@ -555,6 +555,8 @@ def main():
             if scope.get('collection_mode') != 'plugin-handoff-v1' or not scope.get('processing_policy'):
                 raise ValueError('Use a new dedupe-first handoff directory; historical scopes are not migrated')
             validate_policy(scope['processing_policy'])
+            if scope['processing_policy'].get('identity_scope') == 'verified_product_across_os' and not scope.get('cross_platform_product_mapping'):
+                raise ValueError('New cross-platform policy requires the product mapping frozen in scope')
             if load(run_dir / 'handoff.json')['status'] != 'PACKAGE_RECEIVED':
                 raise ValueError('Receive the original plugin ZIP before pre-review')
             if not args.media_index or not args.embedding_cache or args.apply:
@@ -563,7 +565,8 @@ def main():
                 raise ValueError('Date disagrees with pinned handoff scope')
             result = prepare_queue(scope['target_date'], args.media_index, args.embedding_cache,
                                    run_dir / 'pre-review/plan.json', scope['processing_policy'], args.history_vector_pack,
-                                   orientation_policy=scope.get('media_orientation_policy'))
+                                   orientation_policy=scope.get('media_orientation_policy'),
+                                   product_mapping=scope.get('cross_platform_product_mapping'))
         elif args.command == 'provision':
             result = provision(config, Feishu()) if args.apply else {'status': 'dry_run', 'url': table_url(config), 'fields': FIELDS}
         else:

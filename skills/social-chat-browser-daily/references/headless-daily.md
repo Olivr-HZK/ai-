@@ -41,15 +41,15 @@ D须替换为实际YYYY-MM-DD。新五组断点为 collector-state/runs/D_game_t
 
 ## 2. 筛选与原素材入表
 
-2026-11-04模板空历史修正优先：按config.plugin_handoff.previous_day_template_dedupe固定v2策略，新scope同时深复制template_identity_mapping。用social_chat_template_history.load_confirmed_history承接全部已确认结构（优先经SHA核验的template-history-latest.json），不因前日未入选、未入表或前日自己的跨日核验pending丢掉确认结构。前日来源/身份已核验且无可用模板时建立当天新基线，再同产品/系统日内模板去重，不整组待核；真实数据/身份异常不当零。显式Tizz别名归同产品，OS仍分开；其他名称不模糊合并。用户已授权本批31条模板待核按v2修订，原交付/入表证据保留。
+当前新批模板策略：按config.plugin_handoff.previous_day_template_dedupe固定v3策略，新scope同时冻结cross_platform_product_mapping。用social_chat_template_history.load_confirmed_history承接全部已确认结构（优先经SHA核验的template-history-latest.json），不因前日未入选、未入表或前日自己的跨日核验pending丢掉确认结构。前日来源/身份已核验且无可用模板时建立当天新基线，再已核实同产品双端日内模板去重，不整组待核；真实数据/身份异常不当零。新批按冻结映射核实同产品双端后合并模板组；历史v2保留原系统边界；其他名称不模糊合并。用户已授权本批31条模板待核按v2修订，原交付/入表证据保留。
 
-2026-11-09前日模板备用来源：新scope启用时，本地缺证据可按[飞书原附件备用来源](content-review.md#飞书原附件备用来源)获取固定参考日同产品同系统的原附件。已有记录按原件SHA-256补回。仅有表内候选时，视觉确认同模板才剔除，未匹配仍待核。
+2026-11-09前日模板备用来源：新scope启用时，本地缺证据可按[飞书原附件备用来源](content-review.md#飞书原附件备用来源)获取固定参考日已核实同产品双端的原附件。已有记录按原件SHA-256补回。仅有表内候选时，视觉确认同模板才剔除，未匹配仍待核。
 
 筛选第一步先执行config.orientation_filter并在新scope深复制固定。原文件/日期/身份核验后、重投和CLIP之前，用ffprobe取得实际首视频流宽高、sample_aspect_ratio和旋转元数据，按实际显示方向判定；图片解码取得显示尺寸（含EXIF方向）。宽>高为横屏直接排除，正方形/竖屏保留；不按缩略图判断。多图逐原图排除横图、剩余原图继续；整条无剩余则排除。未知尺寸/旋转信息冲突记pending，不伪造0或放行。excluded-landscape.json逐文件保存广告ID、源SHA256/大小、原probe及哈希或图像尺寸证据、实际显示宽高、规则和排除原因，汇总排除条数/文件数；横屏不进入后续向量、六帧/主体/模板/语言审核或入表。此前原报告/文件保持，不重算旧scope。
 
 沿SKILL.md及pre-review.md、content-review.md完成原筛选四道和前一天模板比对。独立采集ZIP含原下载报告和各预设同源结构化 JSON：按实际页/位置/广告ID关联，App/系统/估值/重投取metadata实际观察；缺App ID留空，未知重投不造false。原报告不改写。保存原包交接清单及SHA256，标准化媒体索引；新筛选scope记录真实execution_origin=scheduled、collection_origin=guangdada-direct、源包与采集summary哈希，固定config中的processing_policy、ranking.mode=all、previous_day_template_dedupe和image_replication_after_ingestion。不得伪标为用户手动交包：现有manual-only prepare不是此入口，勿调用它来假造触发来源；按现有pre-review输入格式建立真实未审核scope与索引，再运行pre-review及后续流程，不能手填完成状态。
 
-先尺寸筛选后再剔明确重投，剩余非重投已取得视频/图片先同App/系统CLIP0.9日内去重、前7自然日封面去重；历史使用同一已核实模型和指纹，缺日留账。只对剩余项实际查看六帧/全部原图，同次做男性有意义展示、女频伴侣/恋爱相关、排除真人主持式推广、风格与模板判断；存疑补证据，仍存疑不纳入。与D−1同App/系统完整已确认模板对照，确认重复剔当天项；缺历史记pending，不当零历史。保存当天全部已确认模板及剔除关联供次日使用，向量包不能代替模板证据。
+先尺寸筛选后再剔明确重投，剩余非重投已取得视频/图片先已核实同产品双端CLIP0.9日内去重、前7自然日封面去重；历史使用同一已核实模型和指纹，缺日留账。只对剩余项实际查看六帧/全部原图，同次做男性有意义展示、女频伴侣/恋爱相关、排除真人主持式推广、风格与模板判断；存疑补证据，仍存疑不纳入。与D−1已核实同产品双端完整已确认模板对照，确认重复剔当天项；缺历史记pending，不当零历史。保存当天全部已确认模板及剔除关联供次日使用，向量包不能代替模板证据。
 
 所有合格模板代表按实际展示估值降序交付，不截100条/10%。入表前核验主要文案和完整音轨口播的单主语言，品牌/背景歌词不决定语言。按既有混合素材交付函数、唯一键和统一命名上传；目标固定既有Base Adz4bj9ECaCCJrsgkj7coheYn3c、表tblwhAqPfQoBXK3Q，原素材字段fldRHIjFcO，链接fldM60UZFW，主语言fldcaMX7YL。写前按ID核对真实schema，不创建旧列。串行写入并独立读回业务字段、token、名称、精确大小和本地SHA256；原素材入库核验后本日任务结束。
 
@@ -82,7 +82,7 @@ D替换为固定目标日。prepare从source-ledger、真实横屏/重投/CLIP/�
 
 上新单位为本次预设下可见且首次发现日=D的广告记录，包含下载失败/缺址及Playable；日期外截止证据不计上新。成功取得文件、失败、Playable、各轮剔除、存疑/待核及入表相互区分，不把未执行步骤记0。只能按真实结果说明范围完整或部分交付，不称全站全量。素材身份重复/日期未知/阶段证据不齐时停止准备并报告具体原因，不伪造日报完成。
 
-`config/afizzy_report_products.json`的明确别名仅用于播报将同竞品iOS/Android合并为一段；不改变原App/系统去重范围、前日模板身份、表广告主或旧scope。未知名称保留原可见名，不模糊猜测合并；未观察到的产品不凭旧名单报告全站0。所有门槛保持原scope。
+`config/afizzy_report_products.json`的明确别名仅用于播报将同竞品iOS/Android合并为一段；新批次同时冻结该映射用于已核实同产品双端封面及模板去重；不改变表广告主或旧scope。未知名称保留原可见名，不模糊猜测合并；未观察到的产品不凭旧名单报告全站0。所有门槛保持原scope。
 
 send先核对既有群ID/名称及group类型，持`.afizzy-report.lock`，先落盘确定性UUID和send-intent，再提交一次；先保存message_id，再独立GET核对群、内容、各数字及无mention。读回通过记`report-receipt.json.status=verified`。若仅因现有应用缺少`im:message:readonly/im:message`返回99991672，不扩大权限、不换身份，改用已保存的发送接口服务端规范化正文逐行核对同样内容、群和message_id，记`verified_by_send_response`、`readback_status=permission_denied`并如实说明“发送回执核验、独立读回受限”；不能称独立读回成功。已知该状态再次执行仅本地核验原发送回执，不反复请求被拒接口。其他未知提交/读回异常仍留断点，不重放POST；存在旧日报回执先核对，禁止双发。同批再次触发只核验原回执，不另发一版。发送卡片、原始响应/读回或权限错误及SHA256均留在原日目录，不输出凭据。
 
@@ -91,3 +91,5 @@ send先核对既有群ID/名称及group类型，持`.afizzy-report.lock`，先�
 每日任务完成以采集范围证据、筛选/前一天模板证据和原素材入库独立读回为准，不等待复刻。未进行复刻如实标明“未启动，等待用户指令”，不标为复刻失败。不能用ZIP存在或审核准备好当入表完成；失败或待审核沿原目录恢复，禁止重建scope绕过。无合格项以真实审核证据记不适用。
 
 不发启动消息或@全体；仅按上述2026-11-04新授权向既有群发送唯一结束日报，不增加其他群消息。在当前聊天报告目标日、卡片/媒体/失败、各道筛选数量、原入表数、日报message_id、精选ZIP及证据路径；复刻仅标明未自动启动。用户要求每阶段在当前聊天先说明工具、输入范围、具体操作及验收依据，结束报实际数量/失败/待处理和证据；进入下一阶段前继续说明，不逐卡刷屏。无变化的重复核验或已完成且日报已核验批次不重复通知。小红书原00:00与抖音暂停状态不变，不补跑旧历史批次，也不自动接管其他聊天的357条旧复刻队列。
+
+新批次跨端规则（覆盖本文件旧的“系统分开”说明）：scope 深复制 config/afizzy_report_products.json 的 products，包装为 cross_platform_product_mapping={version: report-product-aliases-v1, products: ...}。明确同产品的双端在日内/前七日封面及前一天/日内模板审核中合并；身份不明不猜测。模板须实际画面确认，日内代表使用 representatives(records, scope=scope)；保留原始App ID和系统。旧scope不改。

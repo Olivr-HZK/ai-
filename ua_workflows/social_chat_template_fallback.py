@@ -14,7 +14,7 @@ from requests import RequestException
 from ua_workflows import social_chat_browser_daily as daily
 from ua_workflows.social_chat_attachments import resolve_field
 from ua_workflows.social_chat_media_orientation import IMAGES, VIDEOS, inspect_media
-from ua_workflows.social_chat_template_history import FEISHU_FALLBACK, history_state, identity
+from ua_workflows.social_chat_template_history import FEISHU_FALLBACK, history_state, identity, template_identity
 
 FIELDS = ('目标日期', '首次发现日期', '广告主', '平台', '来源', 'App ID', '广告ID', '唯一键', '素材类型', '当前入选')
 MAX_BYTES = 512 * 1024 * 1024
@@ -129,11 +129,14 @@ def prepare(run_dir, app, os_name, *, app_id='', ad_id='', expected=(), client=N
         raise ValueError('恢复原件须指定广告 ID 和全部原件 SHA-256')
     mapping = scope['template_identity_mapping']
     product = identity(app, os_name, mapping, app_id)
+    comparison = template_identity({'app': app, 'os': os_name, 'app_id': app_id}, scope) if not expected else product
+    cross_platform = comparison[1] is None
     root = run_dir / 'template-history-fallback'
     root.mkdir(exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix='references-', dir=root))
     result = {'reference_date': day, 'scope_sha256': hashlib.sha256(scope_bytes).hexdigest(),
-              'product': product[0], 'os': os_name, 'ad_id': ad_id,
+              'product': comparison[0], 'os': os_name, 'ad_id': ad_id,
+              'identity_scope': 'verified_product_across_os' if cross_platform else 'same_product_and_os',
               'mode': 'restore_original' if expected else 'compare_only', 'coverage': 'partial',
               'references': [], 'issues': []}
     try:
@@ -149,13 +152,16 @@ def prepare(run_dir, app, os_name, *, app_id='', ad_id='', expected=(), client=N
                     or text['平台'] != '广大大' or text['来源'] != '每日最新'
                     or text['素材类型'] not in ('图片', '视频') or not candidate
                     or (ad_id and ad_id != candidate) or (not expected and fields.get('当前入选') is not True)
-                    or record_os(fields, day, candidate) != os_name):
+                    or record_os(fields, day, candidate) not in (('iOS', 'Android') if cross_platform else (os_name,))):
                 continue
+            candidate_os = record_os(fields, day, candidate)
             try:
-                candidate_product = identity(text['广告主'], os_name, mapping, text['App ID'])
+                candidate_product = (identity(text['广告主'], candidate_os, mapping, text['App ID']) if expected
+                                     else template_identity({'app': text['广告主'], 'os': candidate_os,
+                                                             'app_id': text['App ID']}, scope))
             except ValueError:
                 continue
-            if candidate_product == product and not (app_id and text['App ID'] and text['App ID'] != app_id):
+            if candidate_product == comparison and not (not cross_platform and app_id and text['App ID'] and text['App ID'] != app_id):
                 matches.append((candidate, row))
         counts = Counter(candidate for candidate, _ in matches)
         for candidate, row in matches:
@@ -169,6 +175,9 @@ def prepare(run_dir, app, os_name, *, app_id='', ad_id='', expected=(), client=N
                 result['issues'].append({'ad_id': candidate, 'reason': str(error) if type(error) is ValueError else type(error).__name__})
                 continue
             result['references'].append({'ad_id': candidate, 'record_id': record_id,
+                                         'app': daily.text_field(row['fields']['广告主']),
+                                         'app_id': daily.text_field(row['fields'].get('App ID')),
+                                         'os': record_os(row['fields'], day, candidate),
                                          'kind': daily.text_field(row['fields']['素材类型']), 'sources': sources})
     except (KeyError, TypeError, ValueError, OSError, RequestException) as error:
         result['issues'].append({'reason': type(error).__name__})

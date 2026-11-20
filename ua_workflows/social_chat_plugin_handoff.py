@@ -6,7 +6,7 @@ from pathlib import Path
 import zipfile
 
 MODE = 'plugin-handoff-v1'
-from ua_workflows.social_chat_template_history import FEISHU_FALLBACK, VERSION as TEMPLATE_VERSION, policy_for as template_policy_for
+from ua_workflows.social_chat_template_history import FEISHU_FALLBACK, BASELINE_VERSION, VERSION as TEMPLATE_VERSION, policy_for as template_policy_for
 PREVIOUS_DAY_TEMPLATE_POLICY = template_policy_for(TEMPLATE_VERSION)
 
 
@@ -78,6 +78,9 @@ def prepare(target, run_dir, config, source_zips=(), execution_origin='manual'):
         'collection_complete_21_apps': False, 'auto_browser_collection': False,
         'auto_retry_downloads': False, 'replication_trigger': 'manual', 'feishu': config['feishu']}
     if not existing:
+        from ua_workflows.social_chat_product_identity import load_default_mapping
+        if scope['processing_policy'].get('identity_scope') == 'verified_product_across_os':
+            scope['cross_platform_product_mapping'] = load_default_mapping()
         from ua_workflows.social_chat_media_orientation import POLICY as ORIENTATION_POLICY
         orientation = config['plugin_handoff'].get('media_orientation_policy')
         if orientation is not None:
@@ -95,7 +98,7 @@ def prepare(target, run_dir, config, source_zips=(), execution_origin='manual'):
                 **template_policy,
                 'reference_date': (date.fromisoformat(target) - timedelta(days=1)).isoformat(),
             }
-            if template_policy['version'] == TEMPLATE_VERSION:
+            if template_policy['version'] in (BASELINE_VERSION, TEMPLATE_VERSION):
                 mapping_path = Path(__file__).resolve().parents[1] / config['plugin_handoff']['template_identity_mapping']
                 scope['template_identity_mapping'] = json.loads(mapping_path.read_text())
                 scope['template_history_fallback'] = FEISHU_FALLBACK
@@ -134,8 +137,10 @@ def prepare(target, run_dir, config, source_zips=(), execution_origin='manual'):
         save(base / 'scope.json', scope)
     if receipt != prior:
         save(base / 'handoff.json', receipt)
-    review_steps = '''第一道筛选直接按插件报告中的明确重投标签剔除，不重新点卡猜测；未见标签仍为未知。随后对全部已下载非重投素材做日内向量去重、目标日前7自然日跨日向量去重，最后按产品一次联合做主体/内容审核、风格打标及模板去重，共四道筛选。
-不先按旧内容审核决定过滤。CLIP阈值0.9，按完整App身份及系统分组，每个日内簇保留展示估值最高者。缺历史日期/身份/向量须留账，不当作零结果。
+    cover_identity = ('已核实同产品双端合并' if processing and processing.get('identity_scope') == 'verified_product_across_os'
+                      else '完整App身份及系统')
+    review_steps = f'''第一道筛选直接按插件报告中的明确重投标签剔除，不重新点卡猜测；未见标签仍为未知。随后对全部已下载非重投素材做日内向量去重、目标日前7自然日跨日向量去重，最后按产品一次联合做主体/内容审核、风格打标及模板去重，共四道筛选。
+不先按旧内容审核决定过滤。CLIP阈值0.9，按{cover_identity}分组，每个日内簇保留展示估值最高者。缺历史日期/身份/向量须留账，不当作零结果。
 生成标准化清单后，运行pre-review入口（--media-index与--embedding-cache），只产生JOINT_REVIEW_PENDING队列，不认证人工审核完成。向量缓存须绑定同一CLIP模型和代理图SHA256；缺缓存先本地计算，不调用OpenRouter或私有接口。
 去重阶段使用原封面或已有3%代理帧；不做内容人工初筛。只对去重剩余项核验完整解码（已有源SHA匹配回执可复用），再按产品分组，一次准备六帧并同时检查内容、模板和风格。源文件/参数/帧哈希一致的证据复用；没有六帧才提取一套，若3%代理已是同参数真实帧，复用并补其余五帧。不得为了三个审核任务各抽一套/看一轮。
 在同一条joint_review中填写content、template、style及画面依据；逐产品俯瞰镜头顺序、动作、对白钩子、交互与结束页，判定仅换角色外观或画法的模板变体；共同版式不等于相同模板。内容或模板存疑暂不纳入；通过项才填写正式风格标签。证据不足可放大/补帧/播放，不宣称一次六帧能保证检出所有问题。
@@ -153,22 +158,24 @@ def prepare(target, run_dir, config, source_zips=(), execution_origin='manual'):
                     'reference_date': (date.fromisoformat(target) - timedelta(days=1)).isoformat()}
         if template_policy != expected:
             raise ValueError('Unsupported pinned previous-day template dedupe policy')
-        identity_label='产品' if template_policy['version']==TEMPLATE_VERSION else 'App'
+        identity_label='产品' if template_policy['version'] in (BASELINE_VERSION, TEMPLATE_VERSION) else 'App'
         missing_rule=('前日来源和身份已核验但无可用模板时建立当天新基线，再做产品内去重；缺文件/坏哈希/真实未审核/身份冲突才pending。'
-                      if template_policy['version']==TEMPLATE_VERSION else '前一天无批次、覆盖不全或缺模板证据记pending，不能当零历史或宣称跨日模板核验完成。')
+                      if template_policy['version'] in (BASELINE_VERSION, TEMPLATE_VERSION) else '前一天无批次、覆盖不全或缺模板证据记pending，不能当零历史或宣称跨日模板核验完成。')
         review_steps += f'''
-本批额外固定前一天模板比对：参考日{template_policy['reference_date']}，按同{identity_label}/系统完整已审核模板库比较，不只看前一天入表清单。
+本批额外固定前一天模板比对：参考日{template_policy['reference_date']}，按同{identity_label}{'（已核实双端合并）' if template_policy['version']==TEMPLATE_VERSION else '/系统'}完整已审核模板库比较，不只看前一天入表清单。
 日内和前7天去重仍都是封面CLIP；前一天模板比对须在联合审核中并列查看源SHA256绑定的六帧/全部原图，必要时补帧/播放，按镜头、脚本钩子、动作、交互及CTA确认，不能用封面向量或模板名称代替。
 确认与前一天同模板时剔除当天项，即使当天估值更高也不替换历史；日内合格组仍取最高估值代表。仅换角色、肤色或画法的相同广告结构也按同模板。存疑暂不纳入。
 逐项记录same_template/distinct/related_not_duplicate/uncertain，以及reference_date、reference_ids、双方证据哈希和判断理由；{missing_rule}
 保存当天全部已确认模板及被跨日剔除项的模板关联，供次日继续比较，避免只存入表项导致同模板隔日重新入选。pre-review只准备封面去重队列，不能认证这一步已完成。'''
-        if template_policy['version'] == TEMPLATE_VERSION:
+        if template_policy['version'] in (BASELINE_VERSION, TEMPLATE_VERSION):
             review_steps += '''
-本批固定新版空历史规则：先按scope.template_identity_mapping核实产品身份，系统仍分开。用social_chat_template_history.load_confirmed_history读取前日（有template-history-latest.json时先验证并加载修订历史）。前日模板是否可用取决于它的结构已实际确认，不取决于最终入表、入选或它自己的更早一天去重是否完成，禁止把待核链条逐日传递。
-前日来源已核验，且该产品没有可用已确认模板（含已证实首次无前批），当天作为新模板基线，继续产品内模板去重，各组保留最高估值代表；不是全部直接入表。只有缺文件/坏哈希/真实未审核/身份冲突等异常才pending，不能把异常装成零模板。参考social_chat_template_history.history_state和representatives；视觉模板关系仍须原图/六帧实际证据，不能只按字符串模板key猜重复。'''
+本批固定新版空历史规则：先核实产品身份；v3按scope.cross_platform_product_mapping核实后双端合并，其他版本仍按原规则分开。用social_chat_template_history.load_confirmed_history读取前日（有template-history-latest.json时先验证并加载修订历史）。前日模板是否可用取决于它的结构已实际确认，不取决于最终入表、入选或它自己的更早一天去重是否完成，禁止把待核链条逐日传递。
+前日来源已核验，且该产品没有可用已确认模板（含已证实首次无前批），当天作为新模板基线，继续产品内模板去重，各组保留最高估值代表；不是全部直接入表。只有缺文件/坏哈希/真实未审核/身份冲突等异常才pending，不能把异常装成零模板。
+统一使用social_chat_template_history.template_identity(row, scope)核对模板分组，load_confirmed_history(前日目录, current=row, scope=scope)读取本产品前日模板，representatives(records, scope=scope)选择日内代表；传入本批完整scope，函数按版本自动合并双端或保留历史规则，不另外按os拆组。记录实际app、app_id、os；视觉模板关系仍须原图/六帧实际证据，不能只按字符串模板key猜重复。'''
         if scope.get('template_history_fallback') == FEISHU_FALLBACK:
-            review_steps += '''
-本地前日审核记录优先。仅在缺原件或缺前日审核记录时，按skills/social-chat-browser-daily/references/content-review.md的飞书备用来源运行social_chat_template_fallback。本地有记录时以同广告ID和全部原件SHA-256核验补回；本地记录缺失时用表内前日同产品、同系统的原附件实际比对，确认同模板才剔除。无匹配或读取失败仍待核。'''
+            fallback_identity = '已核实同产品双端' if template_policy['version'] == TEMPLATE_VERSION else '同产品、同系统'
+            review_steps += f'''
+本地前日审核记录优先。仅在缺原件或缺前日审核记录时，按skills/social-chat-browser-daily/references/content-review.md的飞书备用来源运行social_chat_template_fallback。本地有记录时以同广告ID和全部原件SHA-256核验补回；本地记录缺失时用表内前日{fallback_identity}的原附件实际比对，确认同模板才剔除。无匹配或读取失败仍待核。'''
     review_steps += '''
 2026-11-03最新规则：原素材采集、筛选和入表核验后结束，保存待复刻清单并记awaiting_manual_trigger。视频与图片复刻改为用户手动触发；历史scope的自动启用标记不构成新启动授权。需求池手动状态触发规则以当前用户确认的配置为准，未确认前不得提交。启动后内部继续自动排队、核验和结果回填。
 用户手动启动后，按skills/social-chat-browser-daily/references/image-replication.md或视频CLI处理明确选中的记录，不重复付费或覆盖原素材。'''

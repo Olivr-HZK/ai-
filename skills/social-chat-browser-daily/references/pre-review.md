@@ -2,7 +2,7 @@
 
 **2026-11-03后续新批前置规则**：先按新scope.orientation_filter核验原素材显示宽高，排除宽>高的横屏，再构建下述当日非横屏规范索引并执行重投/向量去重。正方形保留；未知尺寸pending。排除证据与完整原始账独立保存在excluded-landscape.json，不覆盖旧批或原报告，不从代理图猜原视频方向。历史向量覆盖仍按原scope保留，不为新方向规则重算历史库。
 
-新scope固定`processing_policy.version=dedupe-first-joint-review-v2`、`ranking.mode=all`。四道筛选：①横屏原素材及插件报告的明确重投标签；②日内CLIP0.9向量；③目标日前7自然日跨日向量；④按产品一次六帧主体/风格/模板联合审核。第四道结束后保留每个合格同模板组的最高估值代表，全部合格项排序、打包、入表，不截前100/前10%。旧v1及历史scope保留原规则与哈希，25号旧86条不自动重算。
+新scope固定`processing_policy.version=dedupe-first-joint-review-v3`、`ranking.mode=all`。四道筛选：①横屏原素材及插件报告的明确重投标签；②日内CLIP0.9向量；③目标日前7自然日跨日向量；④按产品一次六帧主体/风格/模板联合审核。第四道结束后保留每个合格同模板组的最高估值代表，全部合格项排序、打包、入表，不截前100/前10%。旧v1及历史scope保留原规则与哈希，25号旧86条不自动重算。
 
 ## 实际入口与输入
 
@@ -19,7 +19,7 @@
   --embedding-cache /同模型的本机向量缓存目录
 ```
 
-目标日从本批scope读取；显式`--date`必须与scope相同。要求已接收原ZIP，`--apply`不适用。输出`pre-review/plan.json`：第一道尺寸剔除/暂缓账、两轮逐项去重账、缺失历史日/身份、按App/系统分组的`review_queue`，状态仅`JOINT_REVIEW_PENDING`。拒绝缺目标App身份、缺估值/向量、混模型缓存或变更图像；不把这些项当零或独立新素材。
+目标日从本批scope读取；显式`--date`必须与scope相同。要求已接收原ZIP，`--apply`不适用。输出`pre-review/plan.json`：第一道尺寸剔除/暂缓账、两轮逐项去重账、缺失历史日/身份、按已核实同产品双端合并分组的`review_queue`，状态仅`JOINT_REVIEW_PENDING`。拒绝缺目标App身份、缺估值/向量、混模型缓存或变更图像；不把这些项当零或独立新素材。
 
 ## 便携历史向量包
 
@@ -37,7 +37,7 @@
 
 ## 一套证据、一次人工检查
 
-新批额外在scope固定`previous_day_template_dedupe`：第四道联合审核还须对照目标日前一天同App/系统完整已确认模板库，确认重复剔除当天项、存疑不纳入；缺前一天证据记pending，详见[前一天模板去重](content-review.md#前一天模板去重)。前7天向量比对仍只对封面，向量包不携带完整模板审核证据，不能替代前一天六帧/原图及模板记录。pre-review输出JOINT_REVIEW_PENDING不认证此步骤。
+新批额外在scope固定`previous_day_template_dedupe`：第四道联合审核还须对照目标日前一天已核实同产品双端完整已确认模板库，确认重复剔除当天项、存疑不纳入；缺前一天证据记pending，详见[前一天模板去重](content-review.md#前一天模板去重)。前7天向量比对仍只对封面，向量包不携带完整模板审核证据，不能替代前一天六帧/原图及模板记录。pre-review输出JOINT_REVIEW_PENDING不认证此步骤。
 
 只对review_queue核验视频完整解码（源SHA匹配的既有解码回执可复用），再准备完整六帧；按产品并列查看，同一次填写`joint_review.content/template/style`及实际证据与画面理由。已有六帧先核对原媒体SHA、manifest哈希、六个采样位置与帧哈希，匹配才复用；入口输出`reuse_verified_six_frames`。没有则`extract_one_six_frame_set`，按现有frames脚本生成一套；同参数3%代理可纳入同套并补其余五帧。静态图输出`view_all_original_images`，逐原图一次审核三项。计划不认证人工查看完成，不自动填content/template/style或继承旧准入结论。
 
