@@ -632,7 +632,8 @@ class Runner:
                 return finals, notes
 
             swap_job, seg, story_end, job_src, built = self.swap(master, tag, portraits, post=build, languages=langs)
-            self.save_result(tag, video_sha, ports_sha, swap_job, [out for _, out in built])
+            finals, notes = built
+            self.save_result(tag, video_sha, ports_sha, swap_job, [out for _, out in finals])
             src_lang = src_lang or job_src
             self.put(POOL, rid, {'复刻状态': '拼接中'})
             finals, notes = built
