@@ -193,8 +193,14 @@ def record(client, route, record_id):
 
 def check_record(row, item, scope):
     fields = row['fields']
+    target = item.get('target_date', scope['target_date'])
+    current_date = fields.get(scope.get('date_field', '目标日期'))
+    if scope.get('workflow') == 'main_table_replica' and target is None:
+        # New manual uploads can be undated. Keep that exact blank binding
+        # through source download and delivery; historical dated jobs stay strict.
+        current_date = None if current_date == '' else current_date
     require(row['record_id'] == item['record_id']
-            and fields.get(scope.get('date_field', '目标日期')) == item.get('target_date', scope['target_date'])
+            and current_date == target
             and fields.get(scope.get('media_type_field', '素材类型')) == '视频', 'Source row/date/type changed')
     sources = fields.get(scope['source_field']) or []
     require(len(sources) == 1 and source_identity(sources[0]) == item['source'], 'Original attachment changed')
@@ -794,7 +800,7 @@ class Runner:
         self.submit_paused = result['stopped'] or self.submit_paused
         return result
 
-    def submit_all_logos(self, record_ids=None, *, options=None):
+    def submit_all_logos(self, record_ids=None, *, options=None, api=None, expected_revision=None):
         values = self.state.all()
         selected = set(record_ids) if record_ids is not None else None
         eligible = [value for value in values if value['stage'] == 'analysis_ready' and (selected is None or value['record_id'] in selected)]
@@ -832,7 +838,8 @@ class Runner:
             self.state.put(value['record_id'], value)
             self.observe('submit_all_logos')
 
-        result = logo_many(self.api, list(by_id), self.checkpoint, on_result=submitted, options=options)
+        result = logo_many(api or self.api, list(by_id), self.checkpoint, on_result=submitted,
+                           options=options, expected_revision=expected_revision)
         self.submit_paused = result['stopped']
         return result
 

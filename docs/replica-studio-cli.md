@@ -18,7 +18,7 @@
 | `characters ID` | `GET /api/jobs/{identifier}` | 只读列出任务角色ID和当前人物参考图 |
 | `portrait ID IMAGE` | `POST /api/jobs/{identifier}/portrait/{source_id}` | 上传你提供的图片并设为指定角色当前参考图；不调用生图或视频生成 |
 | `swap ID --yes` | `POST /api/jobs/{identifier}/actions/videos` | 按当前参考图生成模型换人片段，使用设备令牌的 `run` 权限 |
-| `logo ID...` | `POST /api/jobs/{identifier}/actions/logo_replace` | 多选任务逐条提交 `logo_mode=smart`，不重复付费请求 |
+| `logo ID...` | `POST /api/jobs/{identifier}/actions/logo_replace` | 支持 `smart`、`auto`，以及固定粉色 A 并拼接同语言 CTA 的 `--mode replace` |
 | `translate ID...` | `POST /api/jobs/{identifier}/actions/translate` | 多任务/多语言翻译，支持文字、语音或仅字幕；先只读预检，意图落盘后提交 |
 | `translate --input original`（默认） | 同上，无PUT | 翻译当前原视频；`--source-video`为兼容别名，请求去掉品牌片头和CTA、保留玩法 |
 | `download ID...` | `POST /api/jobs/download/files`，再 GET 结果媒体 | 默认仍是原语言Logo结果；`--step translation --languages ...`下载翻译视频和字幕 |
@@ -93,7 +93,16 @@
 ./scripts/replica-studio download JOB_A JOB_B --output-dir "/absolute/results"
 ```
 
-所有命令输出一份 JSON。`upload` 和 `logo` 返回已接受请求，不代表生成已经完成。上传与记录的对应关系保留在每项结果的 `path`、`request_id`、`ids` 中。
+所有命令输出一份 JSON。`upload` 和 `logo --mode smart/auto` 返回请求的受理状态。上传与记录的对应关系保留在每项结果的 `path`、`request_id`、`ids` 中。
+
+固定换 Logo 并拼接同语言 CTA 使用 CLI 设备授权。先用 `--check-only` 查看原语言和选中的 CTA，再用 `--yes` 提交。完成路径会返回在 `results[].path` 中。超时后用同一断点和输出目录续跑。
+
+```sh
+./scripts/replica-studio logo JOB_A --mode replace --check-only
+./scripts/replica-studio logo JOB_A --mode replace --yes --output-dir /absolute/results
+```
+
+`replace` 固定粉色 A（`logo_e99e39fd6c51`）和品牌名 Afizzy，开启口播品牌名重念和旧品牌片头及 CTA 裁剪，保留玩法。用平台裁剪报告和下载视频时长核对旧 CTA 已移除，随后本地拼接一段原口播语言的 CTA。平台已应用粉色 A 时沿用，明确没有 Logo 可换时在主体左上角补粉色 A。缺语言素材、裁剪未确认和未知回执均留待核对。
 
 其他必要操作：
 

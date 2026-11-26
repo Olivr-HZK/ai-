@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -15,10 +16,13 @@ from ua_workflows import social_chat_browser_daily as daily
 from ua_workflows.replica_request_pool import RequestRunner, PoolState, DemandBlocked, plan_request, fingerprint, record, LANGUAGES
 from ua_workflows.replica_main_translation import MainTranslationMixin
 from ua_workflows.replica_main_images import MainImagesMixin, plan_images
+from ua_workflows.replica_main_fixed_logo import MainFixedLogoMixin
+from ua_workflows.replica_logo_workflow import POLICY as FIXED_LOGO_POLICY
 from ua_workflows.replica_studio_api import ReplicaError, save_private
 from ua_workflows.social_chat_media_orientation import POLICY
 from ua_workflows.social_chat_replica import APP, TABLE, State, ReplicaFeishu, source_identity, TERMINAL
 from ua_workflows.replica_recovery import UNKNOWN
+from ua_workflows.replica_error_messages import describe_error, progress_error
 from ua_workflows.shared.config import DATA_DIR
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,7 +47,8 @@ def config(path=CONFIG):
             or v.get('trigger_mode') != 'request_type' or v.get('trigger_field') != TYPE
             or v.get('trigger_values') != ACTIONS
             or v.get('source_field') != SOURCE or v.get('target_field') != RESULT
-            or v.get('allowed_actions') != ACTIONS or v.get('translation_requires_logo') is not True):
+            or v.get('allowed_actions') != ACTIONS or v.get('translation_requires_logo') is not True
+            or v.get('video_logo_policy') not in (None, FIXED_LOGO_POLICY)):
         raise ValueError('Main-table request destination or type trigger changed')
     return v
 
@@ -75,13 +80,41 @@ def plan(row, *, existing_logo=False):
     if f.get('素材类型') == '图片':
         value = plan_images({**row, 'fields': {**f, TYPE: action}}, SOURCE)
     else:
-        value = plan_request({'record_id': rid, 'fields': fields}, row)
+        value = plan_request({'record_id': rid, 'fields': fields}, row, allow_missing_date=True)
     if action == '替换语言':
         value['languages'] = list(dict.fromkeys(LANGUAGES[x] for x in languages))
         value['pipeline'] = ['logo', 'translation']
     value['input_fingerprint'] = input_fingerprint(row)
     value.pop('projection', None)
     return value
+
+
+class MainTableFeishu(ReplicaFeishu):
+    """Use the public batch reader for single main-table records, without writes."""
+    def call(self, method, route, **kwargs):
+        prefix = f'bitable/v1/apps/{APP}/tables/{TABLE}/records/'
+        rid = route[len(prefix):] if route.startswith(prefix) else ''
+        if method != 'GET' or not re.fullmatch(r'rec[A-Za-z0-9]+', rid):
+            return super().call(method, route, **kwargs)
+        refreshed = False
+        while True:
+            try:
+                value = super().call('POST', prefix + 'batch_get', json={'record_ids': [rid]})
+                break
+            except ValueError as error:
+                if 'code=99991663' in str(error) and not refreshed:
+                    self.__init__()
+                    refreshed = True
+                    continue
+                if 'code=1254607' in str(error):
+                    raise ReplicaError('read_failed', 'Main-table record temporarily not ready') from None
+                raise
+        rows = value.get('records')
+        if value.get('absent_record_ids') or value.get('forbidden_record_ids'):
+            raise ReplicaError('read_failed', 'Main-table record unavailable; no business operation replayed')
+        if not isinstance(rows, list) or len(rows) != 1 or rows[0].get('record_id') != rid:
+            raise ValueError('Feishu batch record identity mismatch')
+        return {'record': rows[0]}
 
 
 class MainState(PoolState):
@@ -129,7 +162,17 @@ class MainState(PoolState):
             self.scope, self.items = candidate, {v['record_id']: v for v in items}
 
 
-class MainRunner(MainImagesMixin, MainTranslationMixin, RequestRunner):
+class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, RequestRunner):
+    def __init__(self, state, settings, *args, feishu=None, **kwargs):
+        owned = feishu is None
+        super().__init__(state, settings, *args, feishu=MainTableFeishu() if owned else feishu, **kwargs)
+        self._owns_feishu = owned
+
+    def refresh_feishu(self):
+        if self._owns_feishu and (self.feishu is None or time.monotonic() - self._feishu_auth_at >= 3600):
+            self.feishu = MainTableFeishu()
+            self._feishu_auth_at = time.monotonic()
+
     def observe(self, phase, **extra):
         if not any(v['stage'] not in TERMINAL or v['stage'] in UNKNOWN for v in self.state.all()):
             return self.state.summary(scheduling='main_table', batch_phase='waiting_request', **extra)
@@ -224,6 +267,9 @@ class MainRunner(MainImagesMixin, MainTranslationMixin, RequestRunner):
                     item.update(execution_id=str(uuid.uuid4()), requested_at=self.now(), trigger_mode='request_type')
                     if item['action'] == '替换语言' and item.get('engine') != 'videolab':
                         item['translation_policy'] = 'text-voice-remove-cta-v1'
+                    if (item['action'] == '替换logo' and item.get('engine') != 'videolab'
+                            and self.settings.get('video_logo_policy') == FIXED_LOGO_POLICY):
+                        item['video_logo_policy'] = FIXED_LOGO_POLICY
                     save_private(path, item)
                 current = self._write_fields(rid, {EXECUTION: item['execution_id'],
                     PROGRESS: '上传中', MESSAGE: ('已检测到图片替换logo需求，等待Video Lab GPT Image 2'
@@ -235,7 +281,7 @@ class MainRunner(MainImagesMixin, MainTranslationMixin, RequestRunner):
                 with self._guard:
                     self.state.add(item)
             except DemandBlocked as error:
-                self._write_fields(rid, {PROGRESS: '需人工处理', MESSAGE: str(error)})
+                self._write_fields(rid, {PROGRESS: '需人工处理', MESSAGE: describe_error(error, stage='validation', trusted=True)})
 
     def _admit_existing_logo(self, row):
         from ua_workflows.replica_studio_api import step_state
@@ -275,6 +321,25 @@ class MainRunner(MainImagesMixin, MainTranslationMixin, RequestRunner):
                             existing_attachments=attachments,
                             existing_logo={'job_id': job_id, 'result_file': view['result_file']},
                             translation_policy='legacy-voice' if legacy else 'text-voice-remove-cta-v1')
+                if old:
+                    previous = self.state.get(rid)
+                    fixed_input = previous.get('fixed_logo_input')
+                    prior_fixed = (old.get('existing_logo') or {}).get('fixed_delivery')
+                    if prior_fixed:
+                        if (sum(a['file_token'] == prior_fixed['file_token'] for a in attachments) != 1
+                                or old['existing_logo']['result_file'] != view['result_file']):
+                            raise DemandBlocked('固定Logo片尾成品或Replica主体与原交付回执不一致')
+                        item['existing_logo']['fixed_delivery'] = prior_fixed
+                    elif fixed_input:
+                        output = previous.get('output') or {}
+                        matching = [a for a in attachments if a == {'file_token': previous.get('feishu_token'),
+                                    'name': output.get('name'), 'size': output.get('size')}]
+                        if (len(matching) != 1 or not output.get('sha256') or not fixed_input.get('sha256')
+                                or fixed_input.get('result_file') != view['result_file']):
+                            raise DemandBlocked('固定Logo片尾成品或Replica主体与原交付回执不一致')
+                        item['existing_logo']['fixed_delivery'] = {
+                            'file_token': matching[0]['file_token'], 'sha256': output['sha256'],
+                            'logo_input_sha256': fixed_input['sha256']}
                 save_private(path, item)
             current = self._write_fields(rid, {EXECUTION: item['execution_id'], PROGRESS: '复刻中',
                                                 MESSAGE: '已检测到Logo成品，等待核验并翻译口播'})
@@ -286,7 +351,7 @@ class MainRunner(MainImagesMixin, MainTranslationMixin, RequestRunner):
                 if self.record_available(rid):
                     self.state.install_followup(item)
         except DemandBlocked as error:
-            self._write_fields(rid, {PROGRESS: '需人工处理', MESSAGE: str(error)})
+            self._write_fields(rid, {PROGRESS: '需人工处理', MESSAGE: describe_error(error, stage='validation', trusted=True)})
 
     def _eligible(self, rid):
         self.refresh_feishu()
@@ -301,7 +366,7 @@ class MainRunner(MainImagesMixin, MainTranslationMixin, RequestRunner):
                  and f.get(EXECUTION) == item['execution_id']
                  and input_fingerprint(row) == item['input_fingerprint']
                  and f.get('素材类型') == item.get('media_type','视频')
-                 and f.get('目标日期') == item['target_date']
+                 and (f.get('目标日期') or None) == item['target_date']
                  and sources == item.get('sources',[item['source']]))
         value = self.state.get(rid)
         if item.get('existing_logo'):
@@ -348,12 +413,17 @@ class MainRunner(MainImagesMixin, MainTranslationMixin, RequestRunner):
             }:
                 message = review_message
             fields = {PROGRESS: names.get(v['stage'], '需人工处理'), MESSAGE: v.get('error') or message}
+            if v.get('error') or v['stage'] in UNKNOWN or v['stage'] in {'failed', 'source_failed', 'needs_review', 'image_unknown'}:
+                fields[MESSAGE] = progress_error(v)
             if v.get('job_id'):
                 fields[JOB] = v['job_id']
             if v['stage'] == 'verified':
                 fields[STATUS] = '结果返回'
                 fields[MESSAGE] = review_message or '成品已下载核验并写回本行复刻附件'
-            if any(row['fields'].get(k) != value for k, value in fields.items()):
+            # Feishu omits empty text cells or returns null after clearing them.
+            # Progress fields here are text/select values; an empty cell already
+            # satisfies an empty message and must not trigger another write.
+            if any((row['fields'].get(k) or '') != value for k, value in fields.items()):
                 self._write_fields(rid, fields)
 
 
@@ -395,12 +465,13 @@ def main(argv=None):
     worker = {'pid': os.getpid(), 'started_at': time.time(), 'phase': 'initializing',
               'table_id': TABLE, 'trigger_mode': 'request_type', 'trigger_field': TYPE,
               'trigger_values': ACTIONS, 'demand_pool_bound': False,
-              'auth_mode': settings.get('auth_mode')}
+              'auth_mode': settings.get('auth_mode'), 'video_logo_policy': settings.get('video_logo_policy')}
     save_private(args.run_dir / 'worker.json', worker)
     try:
         (args.run_dir / 'pause-requested').unlink(missing_ok=True)
         runner = MainRunner(MainState(args.run_dir, settings), settings, poll_interval=args.poll_interval)
-        runner._sync_progress()
+        # The control lane admits new requests before its normal progress sync.
+        # Slow historical progress writes must not block watcher startup.
         worker['phase'] = 'watching_main_table'; save_private(args.run_dir / 'worker.json', worker)
         runner.run(); worker['phase'] = 'paused'
     except BaseException as error:

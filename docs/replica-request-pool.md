@@ -1,6 +1,6 @@
 # 复刻需求池
 
-> 2026-11-04已按用户要求停用此模式及来源表创建草稿入口。当前使用[主表独立复刻](replica-main-table.md)，每行一个需求、一个返回结果，不绑定需求池。以下为历史设计与任务证据，保留记录，不作为当前启动说明。
+> 本文记录 2026-11-04 停用的旧需求池模式及来源表草稿入口。目前换人需求池与竞品素材主表各自监听。当前操作请参见[换人需求池监听](replica-pool-concurrency.md)和[主表独立复刻](replica-main-table.md)。
 
 [打开需求池](https://scnmrtumk0zm.feishu.cn/base/Adz4bj9ECaCCJrsgkj7coheYn3c?table=tblKXqqPOYqk3XPd&view=vewBQwRBO3)。它与“广大大竞品”在同一Base，`关联原素材`是实际单向关联；一条需求对应一条原素材，同一素材可以建多条独立需求。
 

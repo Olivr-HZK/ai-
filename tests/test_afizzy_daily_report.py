@@ -47,10 +47,32 @@ class Client:
 
 @pytest.fixture
 def base(tmp_path,monkeypatch):
-    def prepare(path,config):
+    def prepare(path,config,*,client=None):
         result=payload();report.save(path/'report/payload.json',result);return result
     monkeypatch.setattr(report,'prepare',prepare)
     return tmp_path
+
+
+def test_imported_successful_report_never_calls_network(base):
+    saved_payload = payload()
+    report.save(base/'report/payload.json', saved_payload)
+    ack = {'status':'accepted', 'message_id':'om_external', 'chat_id':'oc_allowed',
+           'target_date':'2026-11-03', 'card_sha256':report.digest(saved_payload['card'])}
+    ack_path = base/'report/imported-api-ack.json'
+    report.save(ack_path, ack)
+    receipt = {**ack, 'status':'recorded_by_external_api_ack',
+               'external_ack_path':'report/imported-api-ack.json',
+               'external_ack_sha256':report.sha(ack_path)}
+    report.save(base/'report-receipt.json', receipt)
+
+    class NoNetwork:
+        def call(self, *args, **kwargs):
+            raise AssertionError('A successful imported report must not be sent again')
+
+    assert report.send(base, config(), NoNetwork()) == receipt
+    report.save(ack_path, {**ack, 'message_id':'om_changed'})
+    with pytest.raises(ValueError, match='hash mismatch'):
+        report.send(base, config(), NoNetwork())
 
 
 def test_merge_oses_keep_unknown_and_failures_separate():
@@ -174,6 +196,67 @@ def test_both_channels_group_competitor_regions_and_preserve_legacy_payload():
     legacy_text = build_payload(legacy_stats, url)['markdown']['content']
     assert '\nzeta：上新 **2** → 入表 **1**' in legacy_text
     assert '地区待确认' not in legacy_text
+
+
+def test_feishu_list_names_drive_both_channels_and_are_frozen_for_the_day(tmp_path, monkeypatch):
+    target = '2026-11-23'
+    run = tmp_path / target
+    cfg = config()
+    cfg['feishu'] = {'app_token': 'test-base', 'table_id': 'materials', 'base_url': 'https://example.feishu.cn/base/test'}
+    setting = cfg['daily_workflow']['completion_broadcast']
+    setting.update(version='test', first_target_date='2026-11-03', product_groups=str(tmp_path / 'products.json'),
+                   competitor_names={'table_id': 'competitors', 'first_target_date': target})
+    report.save(tmp_path / 'products.json', {'products': [dict(GROUPS['products'][0], region='欧美及巴西')]})
+    data = rows()
+    data[0]['app'] = 'Emochi  android'
+    data[2]['app'] = 'Store Name'
+    monkeypatch.setattr(report, 'evidence_rows', lambda base: data)
+    for name, value in {
+        'scope.json': {'target_date': target},
+        'selection.json': {'target_date': target},
+        'validation.json': {'status': 'passed', 'expected_fields_matched': True,
+                            'exact_token_name_size_and_local_sha256_verified': True,
+                            'files': [{'id': 'R1', 'record_id': 'rec_verified'}]},
+        'pre-review/plan.json': {'missing_history_dates': []},
+        **{name: {} for name in ('source-ledger.json', 'all-downloaded-media-index.json', 'excluded-landscape.json',
+                                 'relaunch-exclusions.json', 'review_observations.json', 'previous-day-template-review.json',
+                                 'template-groups.json')},
+    }.items():
+        report.save(run / name, value)
+    validation_hash = report.sha(run / 'validation.json')
+    report.save(run / 'sync-receipt.json', {'status': 'complete', 'target_date': target, 'verified': 1,
+        'record_ids': ['rec_verified'], 'validation_path': 'validation.json', 'validation_sha256': validation_hash})
+    report.save(run / 'daily-result.json', {'status': 'complete', 'target_date': target, 'workflow_finished': True,
+        'scope_sha256': report.sha(run / 'scope.json'), 'selection_sha256': report.sha(run / 'selection.json'),
+        'source_attachments_sha256': validation_hash, 'sync': {'status': 'complete', 'verified': 1},
+        'collection': {'scope_complete': True}})
+    reads = []
+
+    class ListClient:
+        def listing(self, route):
+            reads.append(route)
+            return [{'fields': {'竞品名称': 'Emochi 新名称', '广告主名称|别名': 'Extra alias；EMOCHI World iOS'}},
+                    {'fields': {'竞品名称': '名单新竞品', '广告主名称|别名': 'Store Name'}},
+                    {'fields': {}}]
+
+    client = ListClient()
+    assert report.report_competitor_names(run, cfg, '2026-11-22', GROUPS, client) is None
+    first = report.prepare(run, cfg, client=client)
+    second = report.prepare(run, cfg, client=client)
+    assert reads == ['bitable/v1/apps/test-base/tables/competitors/records']
+    assert first == second
+    products = first['stats']['products']
+    assert [(p['product'], p['region'], p['new'], p['selected']) for p in products] == [
+        ('Emochi 新名称', '欧美及巴西', 2, 1), ('名单新竞品', '地区待确认', 1, 0)]
+    assert first['stats']['total']['new'] == 3 and first['stats']['verified_records'] == 1
+    assert '**Emochi 新名称**　上新 **2** → 入表 **1**' in first['card']['elements'][-3]['text']['content']
+    assert 'Emochi 新名称：上新 **2** → 入表 **1**' in build_payload(first['stats'], report.table_url(cfg))['markdown']['content']
+
+
+def test_feishu_list_cannot_map_the_same_alias_to_different_competitors():
+    records = [{'fields': {'竞品名称': name, '广告主名称|别名': 'Shared alias'}} for name in ('App A', 'App B')]
+    with pytest.raises(ValueError, match='Ambiguous report alias'):
+        report.competitor_report_groups(GROUPS, records)
 
 
 def test_known_send_is_only_read_back_on_repeat(base):

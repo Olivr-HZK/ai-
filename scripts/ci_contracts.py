@@ -35,7 +35,8 @@ def check(root):
     require(not daily['automatic_replication'] and not daily['video_replication']['enabled'], 'Automatic replication enabled')
     require(daily['replication_trigger'] == 'explicit_user_request_only', 'Manual replication gate drift')
     runbook = (root / daily['runbook']).read_text()
-    require('--presets ' + ' '.join(daily['presets']) in runbook and '05:00' in runbook, 'Runbook/config drift')
+    require('--presets ' + ' '.join(daily['presets']) in runbook
+            and cfg['schedule']['time'] in runbook, 'Runbook/config drift')
     skill = (root / 'skills/social-chat-browser-daily/SKILL.md').read_text()
     require('scripts/material-replica' in skill and 'Video Lab GPT Image 2' in skill, 'Skill/CLI drift')
     image = root / 'ua_workflows/replica_images.py'

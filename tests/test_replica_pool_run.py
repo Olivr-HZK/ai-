@@ -1,0 +1,566 @@
+"""Pool ordering regressions: synthetic files and mocked business APIs only."""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from unittest.mock import MagicMock, Mock, patch
+
+import pytest
+
+from scripts import replica_pool_run as pool
+
+
+def members(*genders):
+    return [dict(source_id=f'C{i}', source_name=f'Person {i}', source_gender=g)
+            for i, g in enumerate(genders, 1)]
+
+
+@pytest.fixture
+def runner(tmp_path):
+    obj = pool.Runner(tmp_path, Mock(), Mock(), {'account_id': 'offline'}, dry=False)
+    obj.cli = Mock()
+    obj.notify = Mock()
+    return obj
+
+
+def test_server_cast_order_does_not_shift_uploaded_images(runner):
+    cast = members('female', 'male', 'male', 'male', 'male')
+    paths = [Path(f'{i}.png') for i in range(5)]
+    with patch.object(pool, 'detect_gender', side_effect=['female'] + ['male'] * 4):
+        result = runner.map_portraits([cast[4], *cast[:4]], paths)
+    assert result == dict(zip([f'C{i}' for i in range(1, 6)], paths))
+
+
+def test_original_twenty_wrong_order_reports_first_and_fifth(runner):
+    cast = members('female', 'male', 'male', 'male', 'male')
+    with patch.object(pool, 'detect_gender', side_effect=['male'] * 4 + ['female']):
+        with pytest.raises(pool.MultiPersonUnsupported) as error:
+            runner.map_portraits([cast[4], *cast[:4]], [Path(f'{i}.png') for i in range(5)])
+    assert '第1张 0.png（男）≠ C1 Person 1（女）' in str(error.value)
+    assert '第5张 4.png（女）≠ C5 Person 5（男）' in str(error.value)
+
+
+def test_filenames_never_override_upload_order_even_same_gender(runner):
+    paths = [Path('C2_b.png'), Path('C1_a.png')]
+    with patch.object(pool, 'detect_gender', return_value='male'):
+        result = runner.map_portraits(members('male', 'male')[::-1], paths)
+    assert result == {'C1': paths[0], 'C2': paths[1]}
+
+
+@pytest.mark.parametrize('name', [
+    'n3_6b827ab7-c9d7-4228-8119-e3fbde5e4ecf_0_1789700989044.png',
+    'C8-亚洲-夜半顶层办公室.png', 'C99_reference.png',
+])
+def test_asset_ids_and_uuid_never_reject_valid_reference(runner, name):
+    with patch.object(pool, 'detect_gender', return_value='male'):
+        assert runner.map_portraits(members('male'), [Path(name)]) == {'C1': Path(name)}
+
+
+def test_ignoring_filename_does_not_bypass_gender_check(runner):
+    with patch.object(pool, 'detect_gender', return_value='female'):
+        with pytest.raises(pool.MultiPersonUnsupported, match='第1张 C8-reference.png（女）≠ C1'):
+            runner.map_portraits(members('male'), [Path('C8-reference.png')])
+
+
+@pytest.mark.parametrize('name', ['female.png', 'male.png', '男.png', '女.png', 'C1_test.png'])
+def test_unknown_image_gender_never_guessed_from_filename(runner, name):
+    with patch.object(pool, 'detect_gender', return_value=''):
+        with pytest.raises(pool.MultiPersonUnsupported, match='识别不出性别，应为女'):
+            runner.map_portraits(members('female'), [Path(name)])
+
+
+@pytest.mark.parametrize('gender', ['', 'unknown', 'mixed'])
+def test_unknown_source_gender_rejected(runner, gender):
+    with patch.object(pool, 'detect_gender', return_value='male'):
+        with pytest.raises(pool.MultiPersonUnsupported, match='第1个角色 C1 性别未知'):
+            runner.map_portraits(members(gender), [Path('a.png')])
+
+
+def test_single_person_mismatch_is_checked(runner):
+    with patch.object(pool, 'detect_gender', return_value='male'):
+        with pytest.raises(pool.MultiPersonUnsupported, match='第1张 a.png（男）≠ C1'):
+            runner.map_portraits(members('female'), [Path('a.png')])
+
+
+@pytest.mark.parametrize('cast,paths', [([], []), (members('male'), []),
+                                        (members('male'), [Path('a'), Path('b')])])
+def test_missing_and_extra_inputs_rejected(runner, cast, paths):
+    with pytest.raises(pool.MultiPersonUnsupported):
+        runner.map_portraits(cast, paths)
+
+
+@pytest.mark.parametrize('ids', [['C1', 'C1'], ['C1', 'C3'], ['bad', 'C2']])
+def test_invalid_role_ids_block(runner, ids):
+    cast = [dict(source_id=i, source_gender='male') for i in ids]
+    with pytest.raises(pool.MultiPersonUnsupported):
+        runner.map_portraits(cast, [Path('a'), Path('b')])
+
+
+def test_gender_map_fallback_and_numeric_role_order(runner):
+    cast = members(*(['male'] * 12))
+    for c in cast:
+        c.pop('source_gender')
+    with patch.object(pool, 'detect_gender', return_value='male'):
+        result = runner.map_portraits(cast[::-1], [Path(f'{i}.png') for i in range(12)],
+                                     {c['source_id']: 'male' for c in cast})
+    assert result['C2'] == Path('1.png')
+    assert result['C10'] == Path('9.png')
+
+
+def setup_swap(runner):
+    video = runner.dir / 'input.mp4'; video.write_bytes(b'offline-video')
+    paths = [runner.dir / 'a.png', runner.dir / 'b.png']
+    for i, p in enumerate(paths): p.write_bytes(bytes([i]))
+    key = hashlib.sha256(video.read_bytes()).hexdigest()[:16]
+    state = {'status': 'analysis_review', 'cast_members': members('female', 'male'),
+             'segments': [{'video_file': 'videos/old.mp4', 'end_s': 5}],
+             'translation': {'source_language': 'en'}}
+    runner.api.job.return_value = state
+    runner.cli.return_value = {'characters': state['cast_members'][::-1]}
+    runner.save_job(key, {'job_id': 'offline-job'})
+    return video, paths, key
+
+
+@pytest.mark.parametrize('allow_unknown_gender', [False, True])
+@pytest.mark.parametrize('cached', [False, True])
+def test_wrong_order_blocks_before_upload_generation_download_or_post(runner, cached, allow_unknown_gender):
+    video, paths, key = setup_swap(runner)
+    if cached:
+        ports = hashlib.sha256('|'.join(hashlib.sha256(p.read_bytes()).hexdigest() for p in paths).encode()).hexdigest()[:16]
+        runner.save_job(key, {'job_id': 'offline-job', 'last_tag': 'row', 'last_ports': ports,
+                              'portrait_policy': pool.PORTRAIT_POLICY})
+    post = Mock()
+    with patch.object(pool, 'detect_gender', side_effect=['male', 'female']):
+        with pytest.raises(pool.MultiPersonUnsupported):
+            runner.swap({'path': video}, 'row', paths, post=post, allow_unknown_gender=allow_unknown_gender)
+    assert [c.args[0] for c in runner.cli.call_args_list] == ['characters']
+    runner.api.session.get.assert_not_called()
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize('gender,approved', [('female', False), ('', True)])
+def test_fixed_order_uploads_exact_role_mapping_then_submits_once(runner, gender, approved):
+    video, paths, key = setup_swap(runner)
+    response = MagicMock(); response.__enter__.return_value = response
+    response.content = b'offline-result'
+    runner.api.session.get.return_value = response
+    with patch.object(pool, 'detect_gender', side_effect=[gender, 'male']):
+        runner.swap({'path': video}, 'row', paths, allow_unknown_gender=approved)
+    uploads = [c for c in runner.cli.call_args_list if c.args[0] == 'portrait']
+    assert {c.args[4]: c.args[2] for c in uploads} == {'C1': str(paths[0]), 'C2': str(paths[1])}
+    assert sum(c.args[0] == 'swap' for c in runner.cli.call_args_list) == 1
+    assert runner.job_state(key)['portrait_policy'] == pool.PORTRAIT_POLICY
+
+
+def test_legacy_segment_never_reused_or_regenerated(runner):
+    video, paths, key = setup_swap(runner)
+    ports = hashlib.sha256('|'.join(hashlib.sha256(p.read_bytes()).hexdigest() for p in paths).encode()).hexdigest()[:16]
+    runner.save_job(key, {'job_id': 'offline-job', 'last_tag': 'row', 'last_ports': ports})
+    with patch.object(pool, 'detect_gender', side_effect=['female', 'male']):
+        with pytest.raises(pool.MultiPersonUnsupported, match='历史换人片段'):
+            runner.swap({'path': video}, 'row', paths)
+    assert [c.args[0] for c in runner.cli.call_args_list] == ['characters']
+
+
+def test_current_final_roundtrip_and_legacy_final_block(runner):
+    result = runner.dir / 'out.mp4'; result.write_bytes(b'offline')
+    runner.save_result('row', 'video', 'ports', 'job', [result])
+    assert runner.load_result('row', 'video', 'ports')['files'] == [str(result)]
+    path = runner.dir / 'finals/row.json'
+    data = json.loads(path.read_text()); data.pop('portrait_policy')
+    path.write_text(json.dumps(data))
+    with pytest.raises(pool.MultiPersonUnsupported, match='历史成品'):
+        runner.load_result('row', 'video', 'ports')
+
+
+def test_final_cache_checks_actual_order_before_reuse_or_legacy_block(runner):
+    result = runner.dir / 'out.mp4'; result.write_bytes(b'offline')
+    runner.save_result('row', 'video', 'ports', 'job', [result])
+    cast = members('female', 'male')
+    runner.cli.return_value = {'characters': cast[::-1]}
+    runner.api.job.return_value = {'cast_members': cast}
+    with patch.object(pool, 'detect_gender', side_effect=['male', 'female']):
+        with pytest.raises(pool.MultiPersonUnsupported, match='第1张'):
+            runner.load_result('row', 'video', 'ports', portraits=[Path('a'), Path('b')])
+    runner.api.session.get.assert_not_called()
+
+
+def test_explicit_redo_does_not_trust_or_delete_legacy_final(runner):
+    result = runner.dir / 'out.mp4'; result.write_bytes(b'offline')
+    runner.save_result('row', 'video', 'ports', 'job', [result])
+    path = runner.dir / 'finals/row.json'
+    data = json.loads(path.read_text()); data.pop('portrait_policy')
+    path.write_text(json.dumps(data))
+    before = path.read_bytes()
+    runner.redo_unverified = True
+    assert runner.load_result('row', 'video', 'ports') is None
+    assert path.read_bytes() == before and result.read_bytes() == b'offline'
+
+
+@pytest.mark.parametrize('unknown', [None, 'intent', 'unknown'])
+def test_explicit_redo_validates_and_never_replays_unknown(runner, unknown):
+    video, paths, key = setup_swap(runner)
+    ports = hashlib.sha256('|'.join(hashlib.sha256(p.read_bytes()).hexdigest() for p in paths).encode()).hexdigest()[:16]
+    runner.save_job(key, {'job_id': 'offline-job', 'last_tag': 'row', 'last_ports': ports})
+    runner.redo_unverified = True
+    if unknown:
+        pool.Checkpoint(runner.dir / 'ck/row.json', 'offline').put('video_swaps', 'offline-job', {'stage': unknown})
+    response = MagicMock(); response.__enter__.return_value = response; response.content = b'result'
+    runner.api.session.get.return_value = response
+    with patch.object(pool, 'detect_gender', side_effect=['female', 'male']):
+        if unknown:
+            with pytest.raises(pool.MultiPersonUnsupported, match='回执未知'):
+                runner.swap({'path': video}, 'row', paths)
+        else:
+            runner.swap({'path': video}, 'row', paths)
+    assert sum(c.args[0] == 'swap' for c in runner.cli.call_args_list) == (0 if unknown else 1)
+    if unknown:
+        assert [c.args[0] for c in runner.cli.call_args_list] == ['characters']
+
+
+def test_explicit_redo_still_rejects_wrong_order(runner):
+    video, paths, key = setup_swap(runner)
+    runner.redo_unverified = True
+    with patch.object(pool, 'detect_gender', side_effect=['male', 'female']):
+        with pytest.raises(pool.MultiPersonUnsupported, match='第1张'):
+            runner.swap({'path': video}, 'row', paths)
+    assert [c.args[0] for c in runner.cli.call_args_list] == ['characters']
+
+
+def test_explicit_redo_cannot_run_whole_pool():
+    with patch.object(pool, 'Feishu') as feishu, patch('sys.argv', ['pool', '--redo-unverified']):
+        with pytest.raises(SystemExit) as error:
+            pool.main()
+    assert error.value.code == 2
+    feishu.assert_not_called()
+
+
+def test_legacy_duplicate_cannot_bypass_validation(runner):
+    runner.duplicate = Mock(return_value=('other-record', [{'file_token': 'old'}]))
+    row = {'record_id': 'record', 'fields': {'需求类型': '替换人物',
+           '原视频': [{'name': 'video.mp4'}], '人物参考图': [{'name': 'a.png'}]}}
+    with pytest.raises(pool.MultiPersonUnsupported, match='相同需求的历史成品'):
+        runner.run_row(row)
+    runner.feishu.call.assert_not_called()
+    runner.cli.assert_not_called()
+
+
+@pytest.mark.parametrize('status', ['', '继续执行'])
+def test_same_name_reference_files_keep_separate_bytes(runner, status):
+    runner.duplicate = Mock(return_value=None)
+    seen = []
+    def download(att, dest):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(att['file_token'].encode()); seen.append(dest)
+        return dest
+    runner.download = Mock(side_effect=download)
+    runner.swap = Mock(side_effect=pool.MultiPersonUnsupported('stop before generation'))
+    row = {'record_id': 'record', 'fields': {'需求类型': '替换人物',
+           '复刻状态': status,
+           '原视频': [{'name': 'video.mp4', 'file_token': 'source'}],
+           '人物参考图': [{'name': 'same.png', 'file_token': 'one'},
+                        {'name': 'same.png', 'file_token': 'two'}]}}
+    with pytest.raises(pool.MultiPersonUnsupported): runner.run_row(row)
+    assert runner.swap.call_args.kwargs['allow_unknown_gender'] is (status == '继续执行')
+    assert seen[1] != seen[2]
+    assert [p.read_bytes() for p in seen[1:]] == [b'one', b'two']
+
+
+def test_confirmed_review_survives_restart_only_for_same_inputs(runner):
+    from ua_workflows.replica_pool_scheduler import input_signature
+    row = {'record_id': 'record', 'fields': {'复刻状态': '继续执行',
+           '人物参考图': [{'file_token': 'original'}]}}
+    runner.expected_signature = input_signature(row)
+    assert runner.portrait_gender_override(row)
+
+    restarted = pool.Runner(runner.dir, Mock(), Mock(), {'account_id': 'offline'},
+                            dry=False, recover_confirmed=True)
+    restarted.expected_signature = input_signature(row)
+    row['fields']['复刻状态'] = '换人中'
+    assert restarted.portrait_gender_override(row)
+    row['fields']['人物参考图'][0]['file_token'] = 'changed'
+    restarted.expected_signature = input_signature(row)
+    assert not restarted.portrait_gender_override(row)
+
+
+def test_main_writes_rejection_without_notification_or_completion(runner):
+    row = {'record_id': 'record', 'fields': {'需求名称': 'offline', '需求类型': '替换人物',
+                                         '需求状态': '已验收', '复刻状态': '继续执行'}}
+    runner.fe = Mock(return_value={'items': [row]})
+    runner.run_row = Mock(side_effect=pool.MultiPersonUnsupported('第1张应该是女'))
+    runner.put = Mock()
+    with patch.object(pool, 'Feishu'), patch.object(pool.ReplicaAPI, 'configured'), \
+         patch.object(pool, 'Runner', return_value=runner), patch('sys.argv', ['pool']):
+        pool.main()
+    payload = runner.put.call_args.args[2]
+    assert payload['复刻状态'] == '待补充信息'
+    assert '第1张应该是女' in payload['执行说明']
+    assert '复刻结果' not in payload
+    runner.notify.assert_not_called()
+
+
+def test_actual_assembly_works_without_tools_on_callers_path(runner):
+    ffmpeg = shutil.which('ffmpeg')
+    if not ffmpeg:
+        pytest.skip('ffmpeg required for real assembly regression')
+    clip = runner.dir / 'synthetic.mp4'
+    subprocess.run([ffmpeg, '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=32x32:r=30',
+                    '-f', 'lavfi', '-i', 'sine=frequency=220:sample_rate=48000', '-t', '0.2',
+                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', str(clip)], check=True)
+    with patch.dict(os.environ, {'PATH': '/no-tools-on-this-path'}):
+        final = runner.assemble(clip, clip, 'synthetic-out')
+    assert final.stat().st_size > 0
+
+
+def confirmed_recovery(runner):
+    video, paths, key = setup_swap(runner)
+    state = runner.api.job.return_value
+    state['queue_ticket'] = 'ticket'
+    for c in state['cast_members']: c['portrait_file'] = 'references/' + c['source_id'] + '.png'
+    cp = pool.Checkpoint(runner.dir / 'ck/row.json', 'offline')
+    cp.put('video_swaps', 'offline-job', {'stage': 'confirmed',
+           'receipt': {'id': 'offline-job', 'queue_ticket': 'ticket'},
+           'portraits': {c['source_id']: c['portrait_file'] for c in state['cast_members']}})
+    for c, p in zip(state['cast_members'], paths):
+        cp.put('portraits', 'offline-job:' + c['source_id'], {'stage': 'portrait_uploaded',
+               'portrait_file': c['portrait_file'], 'identity': {'bytes': p.stat().st_size,
+               'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}})
+    response = MagicMock(); response.__enter__.return_value = response; response.content = b'new-result'
+    runner.api.session.get.return_value = response
+    runner.recover_confirmed = True
+    return video, paths, key, cp, state
+
+
+def test_confirmed_restart_only_polls_original_generation(runner):
+    video, paths, key, cp, state = confirmed_recovery(runner)
+    post = Mock(return_value='assembled')
+    with patch.object(pool, 'detect_gender', side_effect=['female', 'male']):
+        result = runner.swap({'path': video}, 'row', paths, post=post)
+    assert [c.args[0] for c in runner.cli.call_args_list] == ['characters', 'status']
+    assert result[-1] == 'assembled'
+    post.assert_called_once()
+    assert runner.job_state(key)['portrait_policy'] == pool.PORTRAIT_POLICY
+
+
+@pytest.mark.parametrize('change', ['ticket', 'portrait_file', 'reference_sha', 'unknown'])
+def test_recovery_mismatch_never_uploads_or_submits(runner, change):
+    video, paths, key, cp, state = confirmed_recovery(runner)
+    if change == 'ticket': state['queue_ticket'] = 'another-task'
+    if change == 'portrait_file': state['cast_members'][0]['portrait_file'] = 'another.png'
+    if change == 'reference_sha': paths[0].write_bytes(b'changed bytes')
+    if change == 'unknown':
+        record = cp.get('video_swaps', 'offline-job'); record['stage'] = 'unknown'
+        cp.put('video_swaps', 'offline-job', record)
+    with patch.object(pool, 'detect_gender', side_effect=['female', 'male']):
+        with pytest.raises(pool.MultiPersonUnsupported):
+            runner.swap({'path': video}, 'row', paths)
+    assert [c.args[0] for c in runner.cli.call_args_list] == ['characters']
+    runner.api.session.get.assert_not_called()
+
+
+def test_recovery_before_first_generation_can_submit_once(runner):
+    video, paths, key = setup_swap(runner)
+    runner.recover_confirmed = True
+    response = MagicMock(); response.__enter__.return_value = response; response.content = b'result'
+    runner.api.session.get.return_value = response
+    with patch.object(pool, 'detect_gender', side_effect=['female', 'male']):
+        runner.swap({'path': video}, 'row', paths)
+    assert sum(c.args[0] == 'swap' for c in runner.cli.call_args_list) == 1
+
+
+def test_changed_generation_ticket_at_completion_is_not_delivered(runner):
+    video, paths, key, cp, state = confirmed_recovery(runner)
+    state['queue_ticket'] = 'externally-submitted'
+    with pytest.raises(pool.MultiPersonUnsupported, match='生成完成时'):
+        runner.collect_swap('offline-job', 'row', None, {}, key, 'ports')
+    runner.api.session.get.assert_not_called()
+
+
+@pytest.mark.parametrize('status', ['generating', 'queued', 'error', 'interrupted'])
+def test_collection_does_not_deliver_old_segment_when_job_is_not_ready(runner, status):
+    video, paths, key = setup_swap(runner)
+    runner.api.job.return_value['status'] = status
+    post = Mock()
+    with pytest.raises((RuntimeError, pool.PlatformRejected)):
+        runner.collect_swap('offline-job', 'row', post, {}, key, 'ports')
+    post.assert_not_called(); runner.api.session.get.assert_not_called()
+
+
+def test_second_process_cannot_run_an_already_claimed_record(runner):
+    from ua_workflows.replica_pool_scheduler import acquire, record_lock_path
+    fd = acquire(record_lock_path(runner.dir, 'row'))
+    runner._run_row = Mock()
+    try:
+        runner.run_row({'record_id': 'row', 'fields': {}})
+        runner._run_row.assert_not_called()
+    finally:
+        __import__('os').close(fd)
+    runner.run_row({'record_id': 'row', 'fields': {}})
+    runner._run_row.assert_called_once()
+
+
+def delivery(runner):
+    file = runner.dir / 'final.mp4'; file.write_bytes(b'validated video')
+    remote = {}; metadata = {}
+    def attach(path, name):
+        metadata.update(name=name, size=path.stat().st_size)
+        return [{'file_token': 'uploaded'}]
+    def put(table, rid, fields):
+        remote.update(fields)
+        remote['复刻结果'] = [{**a, **metadata} for a in remote['复刻结果']]
+    runner.attach = Mock(side_effect=attach)
+    runner.put = Mock(side_effect=put)
+    runner.fe = Mock(return_value={'items': [{'record_id': 'row', 'fields': remote}]})
+    return file
+
+
+def test_delivery_reuses_confirmed_upload_and_write(runner):
+    file = delivery(runner)
+    runner.deliver_swap('row', [file], ['final.mp4'], 'done')
+    with patch.object(pool, 'pool_rows', return_value=[{'record_id': 'row', 'fields':
+         {'复刻状态': '已完成', '复刻结果': [{'file_token': 'uploaded', 'name': 'final.mp4', 'size': file.stat().st_size}]}}]):
+        runner.deliver_swap('row', [file], ['final.mp4'], 'done')
+    runner.attach.assert_called_once(); runner.put.assert_called_once()
+
+
+def test_unknown_attachment_is_never_reuploaded(runner):
+    file = delivery(runner); runner.attach.side_effect = TimeoutError('unconfirmed')
+    with pytest.raises(TimeoutError): runner.deliver_swap('row', [file], ['out.mp4'], 'done')
+    with pytest.raises(pool.MultiPersonUnsupported, match='上传回执'):
+        runner.deliver_swap('row', [file], ['out.mp4'], 'done')
+    runner.attach.assert_called_once(); runner.put.assert_not_called()
+
+
+@pytest.mark.parametrize('applied', [False, True])
+def test_unknown_record_write_is_read_back_not_replayed(runner, applied):
+    file = delivery(runner); runner.put.side_effect = TimeoutError('unknown write')
+    fields = {'复刻状态': '已完成', '复刻结果': [{'file_token': 'uploaded', 'name': 'out.mp4',
+              'size': file.stat().st_size}]} if applied else {}
+    with patch.object(pool, 'pool_rows', return_value=[{'record_id': 'row', 'fields': fields}]):
+        if applied:
+            runner.deliver_swap('row', [file], ['out.mp4'], 'done')
+            runner.deliver_swap('row', [file], ['out.mp4'], 'done')
+        else:
+            with pytest.raises(TimeoutError): runner.deliver_swap('row', [file], ['out.mp4'], 'done')
+            with pytest.raises(pool.MultiPersonUnsupported, match='写表回执'):
+                runner.deliver_swap('row', [file], ['out.mp4'], 'done')
+    runner.attach.assert_called_once(); runner.put.assert_called_once()
+
+
+def test_changed_live_inputs_prevent_result_overwrite(runner):
+    from ua_workflows.replica_pool_scheduler import input_signature
+    file = delivery(runner)
+    old = {'record_id': 'row', 'fields': {'需求状态': '已验收', '人物参考图': [{'file_token': 'old'}]}}
+    runner.expected_signature = input_signature(old)
+    new = {'record_id': 'row', 'fields': {'需求状态': '已验收', '人物参考图': [{'file_token': 'new'}]}}
+    with patch.object(pool, 'pool_rows', return_value=[new]):
+        with pytest.raises(pool.MultiPersonUnsupported, match='生成期间'):
+            runner.deliver_swap('row', [file], ['out.mp4'], 'done')
+    runner.attach.assert_not_called(); runner.put.assert_not_called()
+
+
+def test_changed_portrait_preserves_old_final_and_reuses_its_own_receipts(runner):
+    old_file = runner.dir / 'old.mp4'
+    old_file.write_bytes(b'old')
+    runner.save_result('row', 'video', 'oldports', 'job', [old_file])
+    tag = runner.media_tag('row', 'video', 'newports', [])
+    assert tag != 'row' and tag == runner.media_tag('row', 'video', 'newports', [])
+    assert runner.media_tag('row', 'video', 'oldports', []) == 'row'
+    assert runner.load_result('row', 'video', 'oldports')['files'] == [str(old_file)]
+
+
+def test_confirmed_receipt_on_explicit_continue_is_read_only(runner):
+    video, paths, _, _, _ = confirmed_recovery(runner)
+    runner.recover_confirmed = False
+    with patch.object(pool, 'detect_gender', side_effect=['female', 'male']):
+        runner.swap({'path': video}, 'row', paths)
+    assert [c.args[0] for c in runner.cli.call_args_list] == ['characters', 'status']
+
+
+def editing_row(runner):
+    row = {'record_id': 'row', 'fields': {'需求状态': '已验收', '复刻状态': '换人中',
+           '人物参考图': [{'file_token': 'old'}]}}
+    runner.active_record, runner.expected_status = 'row', '换人中'
+    runner.expected_signature = pool.input_signature(row)
+    return row
+
+
+@pytest.mark.parametrize('operation', ['portrait', 'swap', 'upload', 'logo'])
+def test_fresh_claim_required_before_external_submission(runner, operation):
+    row = editing_row(runner)
+    runner.claim_portraits = row['fields']['人物参考图']
+    row['fields']['原视频'] = [{'file_token': 'different-video'}]
+    with patch.object(pool, 'pool_rows', return_value=[row]), patch.object(pool.subprocess, 'run') as submit:
+        with pytest.raises(pool.ClaimChanged):
+            pool.Runner.cli(runner, operation, 'job')
+    submit.assert_not_called()
+
+
+@pytest.mark.parametrize('field,value', [('复刻状态', '继续执行'), ('需求状态', '修改中')])
+def test_stale_worker_cannot_write_even_its_error(runner, field, value):
+    row = editing_row(runner)
+    row['fields'][field] = value
+    runner.run_row = Mock(side_effect=pool.PlatformRejected('copyright restrictions'))
+    runner.fe = Mock()
+    with patch.object(pool, 'pool_rows', return_value=[row]):
+        assert pool.execute_row(runner, row) == 'superseded'
+    runner.fe.assert_not_called()
+    runner.notify.assert_not_called()
+
+
+def test_existing_attachment_reuse_detects_new_selection_at_final_write(runner):
+    from copy import deepcopy
+    row = editing_row(runner)
+    changed = deepcopy(row)
+    changed['fields']['复刻状态'] = '继续执行'
+    runner.fe = Mock()
+    result = [{'file_token': 'done', 'name': 'film.mp4', 'size': 22}]
+    with patch.object(pool, 'pool_rows', side_effect=[[row], [row], [changed]]):
+        with pytest.raises(pool.ClaimChanged):
+            runner.deliver_swap('row', [], ['film.mp4'], '复用', existing=result)
+    runner.fe.assert_not_called()
+    journals = list((runner.dir / 'deliveries/row').glob('*.json'))
+    assert json.loads(journals[0].read_text())['phase'] == 'uploaded'
+
+
+@pytest.mark.parametrize('ticket,actual', [(None, False), ('other', False), ('current', True)])
+def test_only_own_failed_ticket_reports_provider_rejection(runner, ticket, actual):
+    if ticket:
+        pool.Checkpoint(runner.dir / 'ck/row.json', 'offline').put('video_swaps', 'job',
+            {'stage': 'confirmed', 'receipt': {'id': 'job', 'queue_ticket': ticket}})
+    error = runner.failed_swap('job', 'row', {'queue_ticket': 'current', 'error': 'copyright restrictions'})
+    outcome, fields = pool.pool_failure(error, rejected=isinstance(error, pool.PlatformRejected))
+    assert outcome == ('failed' if actual else 'manual')
+    assert ('版权' in fields['执行说明']) == actual
+
+
+@pytest.mark.parametrize('existing', [True, False])
+def test_delivers_claimed_portrait_after_reference_edit_and_preserves_live_inputs(runner, existing):
+    row = editing_row(runner)
+    runner.claim_portraits = [{'file_token': 'old', 'name': '原图.png'}]
+    row['fields']['人物参考图'] = runner.claim_portraits
+    runner.expected_signature = pool.input_signature(row)
+    row['fields']['人物参考图'] = [{'file_token': 'new', 'name': '新图.png'}]
+    file = runner.dir / 'old.mp4'
+    file.write_bytes(b'previously generated')
+    attachment = {'name': 'film.mp4', 'size': file.stat().st_size, 'file_token': 'delivered'}
+    runner.attach = Mock(return_value=[attachment])
+    def api(method, route, **kwargs):
+        assert method == 'PUT'
+        fields = kwargs['json']['fields']
+        assert '人物参考图' not in fields
+        assert '原图.png' in fields['执行说明']
+        row['fields'].update(fields)
+        row['fields']['复刻结果'] = [attachment]
+    runner.fe = Mock(side_effect=api)
+    with patch.object(pool, 'pool_rows', return_value=[row]):
+        runner.check_claim()
+        runner.deliver_swap('row', [] if existing else [file], ['film.mp4'], '成品',
+                            existing=[attachment] if existing else None)
+    assert runner.fe.call_count == 1
+    assert row['fields']['复刻状态'] == '已完成'
+    assert row['fields']['人物参考图'][0]['file_token'] == 'new'
+    assert runner.attach.call_count == (0 if existing else 1)
+    runner.cli.assert_not_called()

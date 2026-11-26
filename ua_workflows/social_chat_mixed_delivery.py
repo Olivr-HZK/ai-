@@ -103,14 +103,43 @@ def verify(rows, desired, attachment_field=DEFAULT_ATTACHMENT_FIELD):
             window.require(same, f'Remote mismatch: {name} / {expected["唯一键"]}')
 
 
-def upload(client, config, path, name):
+class AttachmentUploadError(ValueError):
+    def __init__(self, response):
+        self.response = response
+        super().__init__(f'Attachment upload failed: HTTP {response["http_status"]}, '
+                         f'code={response.get("code")}, request_id={response.get("request_id")}, '
+                         f'log_id={response.get("log_id")}')
+
+
+def upload_media(client, config, path, name, *, max_bytes=None):
+    """Return the attachment token and the identifiers needed for reconciliation."""
     with path.open('rb') as f:
+        size = os.fstat(f.fileno()).st_size
+        if max_bytes is not None and not 0 < size <= max_bytes:
+            raise ValueError('Attachment size outside the single-upload limit')
         response = client.session.post('https://open.feishu.cn/open-apis/drive/v1/medias/upload_all',
-            data={'file_name': name, 'parent_type': 'bitable_file', 'parent_node': config['feishu']['app_token'], 'size': str(path.stat().st_size)},
+            data={'file_name': name, 'parent_type': 'bitable_file', 'parent_node': config['feishu']['app_token'], 'size': str(size)},
             files={'file': (name, f, mimetypes.guess_type(name)[0] or 'application/octet-stream')}, timeout=180)
-    body = response.json()
-    window.require(response.ok and body.get('code') == 0 and body.get('data', {}).get('file_token'), 'Attachment upload failed: ' + str(body.get('code')))
-    return body['data']['file_token']
+    evidence = {'http_status': response.status_code}
+    for header, key in (('X-Request-Id', 'request_id'), ('X-Tt-Logid', 'log_id')):
+        if response.headers.get(header):
+            evidence[key] = response.headers[header]
+    try:
+        body = response.json()
+    except ValueError:
+        raise AttachmentUploadError(evidence) from None
+    code = body.get('code') if isinstance(body, dict) else None
+    if type(code) is int:
+        evidence['code'] = code
+    data = body.get('data') if isinstance(body, dict) else None
+    token = data.get('file_token') if isinstance(data, dict) else None
+    if 200 <= response.status_code < 300 and evidence.get('code') == 0 and isinstance(token, str) and token:
+        return {**evidence, 'file_token': token}
+    raise AttachmentUploadError(evidence)
+
+
+def upload(client, config, path, name):
+    return upload_media(client, config, path, name)['file_token']
 
 
 def upload_selected(client, config, path, *, target_date, sequence, advertiser, source_sha256, cache, part=None):

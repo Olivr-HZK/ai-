@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import test_replica_pipeline as pipeline
 from test_replica_request_pool import API as PoolAPI
 from ua_workflows import replica_main_table as main
-from ua_workflows.replica_studio_api import ReplicaError
+from ua_workflows.replica_studio_api import FIXED_LOGO_OPTIONS, ReplicaError, digest
 
 TYPES = {main.SOURCE:17, main.RESULT:17, main.TYPE:3, main.LANGUAGE:4, main.PORTRAIT:17,
          main.STATUS:3, main.PROGRESS:3, main.MESSAGE:1, main.EXECUTION:1, main.JOB:1}
@@ -107,6 +107,47 @@ class API(PoolAPI):
         return value
 
 
+class MainReadTests(unittest.TestCase):
+    def test_main_record_uses_batch_reader_and_preserves_raw_fields(self):
+        client = main.MainTableFeishu.__new__(main.MainTableFeishu)
+        route = f'bitable/v1/apps/{main.APP}/tables/{main.TABLE}/records/'
+        value = row()
+        value['fields']['链接'] = [{'type': 'url', 'text': '查看详情', 'link': 'https://fixture.invalid/ad'}]
+        with patch.object(main.ReplicaFeishu, 'call', autospec=True, return_value={'records': [value]}) as call:
+            result = client.call('GET', route + 'recMain', params={'text_field_as_array': 'true'})
+        call.assert_called_once_with(client, 'POST', route + 'batch_get', json={'record_ids': ['recMain']})
+        self.assertEqual(result, {'record': value})
+
+    def test_other_routes_and_uncertain_writes_are_forwarded_once(self):
+        client = main.MainTableFeishu.__new__(main.MainTableFeishu)
+        for method, route in [('GET', 'bitable/v1/apps/other/tables/other/records/recMain'),
+                              ('PUT', f'bitable/v1/apps/{main.APP}/tables/{main.TABLE}/records/recMain')]:
+            with self.subTest(method=method), patch.object(main.ReplicaFeishu, 'call', autospec=True,
+                                                          side_effect=TimeoutError('lost receipt')) as call:
+                with self.assertRaises(TimeoutError):
+                    client.call(method, route, json={'fields': {}})
+                call.assert_called_once_with(client, method, route, json={'fields': {}})
+
+    def test_wrong_or_missing_batch_record_blocks(self):
+        client = main.MainTableFeishu.__new__(main.MainTableFeishu)
+        route = f'bitable/v1/apps/{main.APP}/tables/{main.TABLE}/records/recMain'
+        for value in [{'records': []}, {'records': [{'record_id': 'recOther'}]},
+                      {'records': [row(), row()]}, {'records': [], 'absent_record_ids': ['recMain']},
+                      {'records': [row()], 'forbidden_record_ids': ['recMain']}]:
+            with self.subTest(value=value), patch.object(main.ReplicaFeishu, 'call', return_value=value):
+                with self.assertRaises((ValueError, ReplicaError)):
+                    client.call('GET', route)
+
+    def test_batch_reader_refreshes_expired_token_without_replaying_writes(self):
+        client = main.MainTableFeishu.__new__(main.MainTableFeishu)
+        route = f'bitable/v1/apps/{main.APP}/tables/{main.TABLE}/records/recMain'
+        with patch.object(main.ReplicaFeishu, 'call', side_effect=[ValueError('code=99991663'), {'records': [row()]}]) as call, \
+             patch.object(main.MainTableFeishu, '__init__', return_value=None) as refresh:
+            self.assertEqual(client.call('GET', route)['record']['record_id'], 'recMain')
+        refresh.assert_called_once()
+        self.assertEqual(call.call_count, 2)
+
+
 class MainFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp=tempfile.TemporaryDirectory(); self.root=Path(self.temp.name).resolve()
@@ -146,6 +187,148 @@ class MainFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class MainTests(MainFixture):
+    async def test_new_logo_policy_submits_on_device_and_delivers_only_composed_result(self):
+        self.settings['video_logo_policy'] = main.FIXED_LOGO_POLICY
+        story = {'result_file': 'logo/result.mp4', 'sha256': 'a' * 64}
+        device = API(self.backend)
+        device.authenticate = Mock(return_value={'account_id': 'account-a', 'scopes': ['read', 'run', 'download']})
+        device.logo_replace = Mock(side_effect=device.smart_logo)
+        self.runner.fixed_logo_api_factory = lambda: device
+
+        def finish(api, job, checkpoint, output):
+            self.assertIs(api, device)
+            final = output / job['id'] / 'fixed-logo-with-cta.mp4'
+            final.parent.mkdir(parents=True, exist_ok=True)
+            final.write_bytes(b'composed')
+            return {'path': str(final), 'size': final.stat().st_size, 'sha256': digest(final),
+                    'logo_input': story, 'cta_id': 'cta-en', 'language': 'en', 'full_decode_passed': True,
+                    'visual_review_flagged': False, 'visual_review_message': None}
+
+        self.client.tokens['result-token'] = {'name': 'source_logo_cta.mp4', 'size': len(b'composed')}
+        with patch('ua_workflows.replica_main_fixed_logo.require_fixed_logo_tools'), \
+             patch('ua_workflows.replica_main_fixed_logo.fixed_submission_options', return_value=10) as prepare, \
+             patch('ua_workflows.replica_main_fixed_logo.finish_fixed_logo', side_effect=finish):
+            self.start()
+            await self.until(lambda: bool(self.state.items) and self.state.get('recMain')['stage'] == 'verified')
+            prepare.assert_called_once()
+        device.logo_replace.assert_called_once()
+        self.assertEqual(device.logo_replace.call_args.args[1], FIXED_LOGO_OPTIONS)
+        self.assertEqual(self.backend.logos, ['job-source'])
+        self.assertEqual(self.backend.downloads, [])
+        self.assertEqual(self.client.rows['recMain']['fields'][main.RESULT][0]['name'], 'source_logo_cta.mp4')
+        self.assertEqual(self.state.get('recMain')['fixed_logo_input'], story)
+
+    async def test_existing_admission_keeps_its_policy_and_wrong_device_account_is_blocked(self):
+        self.runner._admit()
+        self.settings['video_logo_policy'] = main.FIXED_LOGO_POLICY
+        self.runner._admit()
+        self.assertFalse(self.runner._uses_fixed_logo('recMain'))
+        self.runner.fixed_logo_api_factory = lambda: Mock(
+            authenticate=Mock(return_value={'account_id': 'wrong', 'scopes': ['read', 'run', 'download']}))
+        with self.assertRaises(ReplicaError) as error:
+            self.runner._fixed_logo_api()
+        self.assertEqual(error.exception.code, 'account_changed')
+        self.assertEqual(self.backend.logos, [])
+
+    async def test_failure_writeback_is_readable_but_durable_error_stays_original(self):
+        self.runner._admit()
+        raw = 'apiverse 视频任务失败：output audio may be related to copyright restrictions. Request id: fixture-secret'
+        value = self.state.get('recMain')
+        value.update(stage='failed', error=raw)
+        self.state.put('recMain', value)
+        self.runner._sync_progress()
+        fields = self.client.rows['recMain']['fields']
+        self.assertIn('输出音频可能涉及版权限制', fields[main.MESSAGE])
+        self.assertNotIn('Request id', fields[main.MESSAGE])
+        self.assertEqual(fields[main.PROGRESS], '失败')
+        self.assertEqual(self.state.get('recMain')['error'], raw)
+        self.assertEqual(self.backend.uploads, [])
+        self.assertEqual(self.backend.logos, [])
+
+    async def test_unknown_upload_writeback_keeps_no_replay_explanation(self):
+        self.runner._admit()
+        value = self.state.get('recMain')
+        value.update(stage='upload_unknown', error='read_failed')
+        self.state.put('recMain', value)
+        self.runner._sync_progress()
+        fields = self.client.rows['recMain']['fields']
+        self.assertIn('是否成功尚未确认', fields[main.MESSAGE])
+        self.assertIn('请勿重复提交', fields[main.MESSAGE])
+        self.assertEqual(self.state.get('recMain')['stage'], 'upload_unknown')
+        self.assertEqual(self.backend.uploads, [])
+
+    async def test_direct_video_without_date_completes_once_and_keeps_business_fields(self):
+        fields = self.client.rows['recMain']['fields']
+        for name in ['目标日期', '广告主', '文案语言']:
+            fields.pop(name)
+        fields[main.TYPE] = ['替换logo']
+        before = copy.deepcopy(fields)
+        self.start()
+        await self.until(lambda: bool(self.state.items) and self.state.get('recMain')['stage'] == 'verified')
+        self.assertIsNone(self.state.items['recMain']['target_date'])
+        for name, value in before.items():
+            if name != main.STATUS:
+                self.assertEqual(fields[name], value)
+        self.assertNotIn('目标日期', fields)
+        self.assertNotIn('广告主', fields)
+        self.runner._control_once()
+        self.runner._upload_once()
+        self.assertEqual(self.backend.uploads, ['job-source'])
+        self.assertEqual(self.backend.logos, ['job-source'])
+
+    async def test_direct_video_translation_with_empty_date_completes(self):
+        self.client.rows['recMain'] = row(None, '替换语言')
+        self.client.rows['recMain']['fields']['目标日期'] = ''
+        self.start()
+        await self.until(lambda: bool(self.state.items) and self.state.get('recMain')['stage'] == 'verified')
+        self.assertEqual(self.backend.logos, ['job-source'])
+        self.assertEqual(self.backend.translations, [('job-source', ['ja'])])
+        self.assertEqual(self.client.rows['recMain']['fields']['目标日期'], '')
+
+    async def test_undated_admission_survives_restart_and_blank_readback(self):
+        fields = self.client.rows['recMain']['fields']
+        fields['目标日期'] = ''
+        self.runner._admit()
+        execution = self.state.items['recMain']['execution_id']
+        fields.pop('目标日期')
+        state = main.MainState(self.root, self.settings)
+        runner = main.MainRunner(state, self.settings, api_factory=lambda: API(self.backend), feishu=self.client)
+        runner._admit()
+        self.assertTrue(runner._eligible('recMain'))
+        runner.check_delivery_record(self.client.rows['recMain'], state.items['recMain'])
+        self.assertEqual(state.items['recMain']['execution_id'], execution)
+        self.assertEqual(self.backend.uploads, [])
+
+    async def test_undated_source_changes_block_upload_and_delivery(self):
+        fields = self.client.rows['recMain']['fields']
+        fields.pop('目标日期')
+        self.runner._admit()
+        before = copy.deepcopy(fields)
+        for mutation in [lambda f: f.update({'目标日期': '2026-11-20'}),
+                         lambda f: f.update({'素材类型': '图片'}),
+                         lambda f: f[main.SOURCE][0].update(file_token='changed')]:
+            with self.subTest(mutation=mutation):
+                fields.clear()
+                fields.update(copy.deepcopy(before))
+                mutation(fields)
+                self.assertFalse(self.runner._eligible('recMain'))
+                with self.assertRaises(ValueError):
+                    self.runner.check_delivery_record(self.client.rows['recMain'], self.state.items['recMain'])
+        self.assertEqual(self.backend.uploads, [])
+
+    async def test_invalid_nonempty_date_stays_blocked_and_pool_still_requires_date(self):
+        from ua_workflows.replica_request_pool import plan_request
+        for date in ['today', '2026/11/20', 1795162457]:
+            with self.subTest(date=date):
+                candidate = row()
+                candidate['fields']['目标日期'] = date
+                with self.assertRaises(main.DemandBlocked):
+                    main.plan(candidate)
+        candidate = row()
+        candidate['fields'].pop('目标日期')
+        with self.assertRaises(main.DemandBlocked):
+            plan_request({'record_id': 'recMain', 'fields': main.request_fields(candidate['fields'], 'recMain')}, candidate)
+
     async def test_multiselect_translation_with_logo_uses_one_translation_workflow(self):
         self.client.rows['recMain'] = row(None, '替换语言')
         self.client.rows['recMain']['fields'][main.TYPE] = ['替换logo', '替换语言']
@@ -172,11 +355,38 @@ class MainTests(MainFixture):
     async def test_unchanged_progress_uses_one_snapshot_without_per_record_reads(self):
         self.runner._admit()
         self.runner._sync_progress()
+        # Real Feishu omits an empty text cell after a clear, unlike this fake.
+        self.client.rows['recMain']['fields'].pop(main.MESSAGE, None)
         self.client.calls.clear()
         self.runner._sync_progress()
         self.assertEqual(len(self.client.calls),1)
         self.assertTrue(self.client.calls[0][1].endswith('/records/search'))
         self.assertEqual(self.backend.uploads,[])
+
+    async def test_null_progress_message_does_not_trigger_write(self):
+        self.runner._admit()
+        self.runner._sync_progress()
+        self.client.rows['recMain']['fields'][main.MESSAGE] = None
+        self.client.calls.clear()
+        self.runner._sync_progress()
+        self.assertEqual(len(self.client.calls), 1)
+        self.assertTrue(self.client.calls[0][1].endswith('/records/search'))
+        self.assertEqual(self.backend.uploads, [])
+
+    async def test_old_progress_message_is_cleared_once(self):
+        self.runner._admit()
+        self.runner._sync_progress()
+        self.client.rows['recMain']['fields'][main.MESSAGE] = 'old error'
+        self.client.calls.clear()
+        self.runner._sync_progress()
+        writes = [call for call in self.client.calls if call[0] == 'PUT']
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0][2]['json']['fields'][main.MESSAGE], '')
+        self.client.rows['recMain']['fields'].pop(main.MESSAGE, None)
+        self.client.calls.clear()
+        self.runner._sync_progress()
+        self.assertEqual(len(self.client.calls), 1)
+        self.assertEqual(self.backend.uploads, [])
 
     async def test_only_logo_option_can_be_queried_without_referencing_removed_language_option(self):
         self.client.rows={'recMain':row(None,'替换logo')}

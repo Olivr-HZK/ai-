@@ -186,8 +186,10 @@ def upload_many(factory, paths, checkpoint, *, on_result=None):
             'accepted': sum(item['ok'] for item in results), 'stopped': stopped}
 
 
-def logo_many(api, ids, checkpoint, *, on_result=None, options=None, require_trim_match=False):
+def logo_many(api, ids, checkpoint, *, on_result=None, options=None, require_trim_match=False, expected_revision=None):
     ids, results, stopped = selected_ids(ids), [], False
+    if expected_revision is not None and len(ids) != 1:
+        raise ReplicaError('invalid_selection', 'A frozen Logo revision requires a single task')
     options = api.smart_options() if options is None else options
     for job_id in ids:
         try:
@@ -206,6 +208,10 @@ def logo_many(api, ids, checkpoint, *, on_result=None, options=None, require_tri
             dispatched = False
             try:
                 job = api.job(job_id)
+                if expected_revision is not None and job.get('revision') != expected_revision:
+                    results.append({'id': job_id, 'ok': False, 'code': 'needs_review',
+                                    'message': 'The original job changed before the fixed Logo request'})
+                    continue
                 if job.get('source_kind') == 'playable':
                     results.append({'id': job_id, 'ok': False, 'code': 'playable_not_supported'})
                     continue
@@ -229,7 +235,10 @@ def logo_many(api, ids, checkpoint, *, on_result=None, options=None, require_tri
                     stopped = True
                     raise
                 dispatched = True
-                result = api.logo_replace(job, options) if options.get('logo_mode') == 'auto' else api.smart_logo(job, options)
+                if options.get('logo_mode') in {'auto', 'replace'}:
+                    result = api.logo_replace(job, options)
+                else:
+                    result = api.smart_logo(job, options)
                 record.update(stage='logo_accepted', receipt=result)
                 checkpoint.put('logos', job_id, record)
                 results.append({'id': job_id, 'ok': True, 'code': 'accepted', 'receipt': result})
@@ -250,7 +259,7 @@ def logo_many(api, ids, checkpoint, *, on_result=None, options=None, require_tri
         finally:
             if on_result is not None and results and results[-1]['id'] == job_id:
                 on_result(results[-1])
-    return {'operation': 'auto_logo' if options.get('logo_mode') == 'auto' else 'smart_logo',
+    return {'operation': {'auto': 'auto_logo', 'replace': 'fixed_logo'}.get(options.get('logo_mode'), 'smart_logo'),
             'results': results, 'selected': len(ids), 'stopped': stopped}
 
 
@@ -384,12 +393,16 @@ def parser():
     status.add_argument('--timeout', type=float, default=3600)
     status.add_argument('--interval', type=float, default=3.5)
     status.add_argument('--analysis', action='store_true', help='包含文档公开的分析视图')
-    logo = sub.add_parser('logo', help='多选智能 AI 换 Logo；逐任务入队，不重复已提交付费动作')
+    logo = sub.add_parser('logo', help='换 Logo；replace 固定使用粉色 A，并交付拼接 CTA 后的成片')
     logo.add_argument('ids', nargs='+')
-    logo.add_argument('--mode', choices=['smart', 'auto'], default='smart', help='smart 为全自动；auto 为自动匹配 Logo')
+    logo.add_argument('--mode', choices=['smart', 'auto', 'replace'], default='smart', help='replace 固定使用粉色 A，并拼接同语言 CTA')
     logo.add_argument('--remove-brand-cta', action='store_true', help='去掉品牌片头和 CTA')
     logo.add_argument('--remove-gameplay', action='store_true', help='去掉独立玩法')
-    logo.add_argument('--yes', action='store_true', help='设备授权模式下确认提交付费智能Logo动作')
+    logo.add_argument('--check-only', action='store_true', help='仅预检固定替换任务、Logo 和同语言 CTA')
+    logo.add_argument('--output-dir', type=Path, default=DATA_DIR / 'replica-cli/results')
+    logo.add_argument('--timeout', type=float, default=3600)
+    logo.add_argument('--interval', type=float, default=10)
+    logo.add_argument('--yes', action='store_true', help='设备授权模式下确认提交付费换 Logo 动作')
     characters = sub.add_parser('characters', help='只读列出任务角色ID及当前人物参考图')
     characters.add_argument('id')
     portrait = sub.add_parser('portrait', help='上传你提供的人物图并替换指定角色参考图，不生成图片或视频')
@@ -441,8 +454,12 @@ def parser():
 
 
 def execute(args, factory=None):
+    fixed_logo = args.command == 'logo' and args.mode == 'replace'
+    if fixed_logo and (args.auth_mode == 'browser' or args.session_file):
+        raise ReplicaError('unsupported_action', 'Fixed Logo with CTA requires the device-authorized CLI')
+    auth_mode = args.auth_mode or ('device' if fixed_logo else None)
     factory = factory or (lambda: ReplicaAPI.configured(token_file=args.token_file, session_file=args.session_file,
-                                                       auth_mode=args.auth_mode, confirm_paid=getattr(args, 'yes', False)))
+                                                       auth_mode=auth_mode, confirm_paid=getattr(args, 'yes', False)))
     if args.command == 'login':
         if args.probe:
             return ReplicaAPI().login_start()
@@ -508,6 +525,19 @@ def execute(args, factory=None):
                               input_mode=args.translation_input,
                               trim={'remove_cta': True, 'remove_gameplay': False} if args.translation_input == 'original' else None,
                               check_only=True)
+    if args.command == 'logo':
+        if fixed_logo:
+            from ua_workflows.replica_logo_workflow import run_fixed_logos
+            if args.remove_gameplay:
+                raise ReplicaError('invalid_input', 'Fixed Logo workflow preserves gameplay')
+            if args.check_only:
+                return run_fixed_logos(api, args.ids, output=args.output_dir)
+            with operation_lock(args.checkpoint):
+                checkpoint = Checkpoint(args.checkpoint, auth['account_id'])
+                return run_fixed_logos(api, args.ids, output=args.output_dir, checkpoint=checkpoint,
+                                       timeout=args.timeout, interval=args.interval)
+        if args.check_only:
+            raise ReplicaError('invalid_input', '--check-only requires --mode replace')
     with operation_lock(args.checkpoint):
         checkpoint = Checkpoint(args.checkpoint, auth['account_id'])
         if args.command == 'upload':

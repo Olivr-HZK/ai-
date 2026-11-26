@@ -5,9 +5,9 @@ cd "$(dirname "$0")/.." || exit 1
 
 mkdir -p data/replica-pool-watch data/replica-pool-run
 
-# 重启时先清掉上一次可能遗留的子进程，避免抢锁
+# 只清理本池旧串行进程，不匹配翻译池；并行工作进程由领取锁防重。
 pkill -f "scripts/replica_pool_watch.py" 2>/dev/null
-pkill -f "scripts/replica_pool_run.py" 2>/dev/null
+pkill -f "scripts/replica_pool_run.py --auth-mode device --run-dir data/replica-pool-run([[:space:]]|$)" 2>/dev/null
 sleep 1
 
 ( while true; do
@@ -17,7 +17,7 @@ sleep 1
 WATCH=$!
 
 ( while true; do
-    .venv/bin/python scripts/replica_pool_run.py --auth-mode device --run-dir data/replica-pool-run
+    .venv/bin/python -u scripts/replica_pool_run.py --auth-mode device --run-dir data/replica-pool-run --watch --max-workers 3 --scan-interval 10
     sleep 120
   done ) &
 RUN=$!

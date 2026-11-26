@@ -22,6 +22,7 @@ from ua_workflows.social_chat_replica import (
     APP, TABLE, PipelineRunner, ReplicaFeishu, State, TERMINAL, source_identity, reconcile_logos,
 )
 from ua_workflows.replica_cli import error_result
+from ua_workflows.replica_error_messages import describe_error, progress_error
 from ua_workflows.replica_recovery import UNKNOWN, retry_delay
 from ua_workflows.replica_studio_api import ReplicaAPI, ReplicaError, save_private
 from ua_workflows.replica_translation import translate_many, language_state, download_translations
@@ -95,7 +96,7 @@ def fingerprint(fields):
     return hashlib.sha256(json.dumps(values, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def plan_request(row, source):
+def plan_request(row, source, *, allow_missing_date=False):
     f, sf = row['fields'], source['fields']
     links = relation_ids(f.get('关联原素材'))
     if len(links) != 1 or links[0] != source['record_id']:
@@ -128,7 +129,9 @@ def plan_request(row, source):
     if action == '替换logo' and brand.casefold() != 'afizzy':
         raise DemandBlocked('当前Logo流程使用Afizzy默认品牌；其他品牌需要先配置对应Logo素材')
     target = sf.get('目标日期')
-    if not isinstance(target, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', target):
+    if allow_missing_date and target in (None, ''):
+        target = None  # A manual upload has no collection date; never invent one.
+    elif not isinstance(target, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', target):
         raise DemandBlocked('原素材目标日期缺失或不明确')
     return {'record_id': row['record_id'], 'source_record_id': source['record_id'], 'source_field_name': field,
             'target_date': target, 'action': action, 'source': identity, 'input_fingerprint': fingerprint(f),
@@ -244,7 +247,7 @@ class RequestRunner(PipelineRunner):
                 with self._guard:
                     self.state.add(item)
             except DemandBlocked as error:
-                self._write_fields(rid, {'执行进度': '需人工处理', '执行说明': str(error)})
+                self._write_fields(rid, {'执行进度': '需人工处理', '执行说明': describe_error(error, stage='validation', trusted=True)})
 
     def _eligible(self, rid):
         self.refresh_feishu()
@@ -300,16 +303,9 @@ class RequestRunner(PipelineRunner):
                 self.submit_paused = False
                 item = self.state.items[rid]
                 if self.logo_required(rid):
-                    try:
-                        options = self.api.smart_options()
-                    except ReplicaError as error:
-                        if error.code != 'unavailable':
-                            raise
-                        self.state.put(rid, {**claimed, 'stage': 'needs_review',
-                                            'error_code': error.code,
-                                            'error': '平台换Logo服务不可用，未提交生成：' + str(error)})
+                    result = self._submit_required_logo(rid, claimed)
+                    if result is None:
                         continue
-                    result = self.submit_all_logos([rid], options=options)
                 else:
                     if not self.prepare_translation(rid, item):
                         continue
@@ -320,6 +316,17 @@ class RequestRunner(PipelineRunner):
         self._sync_progress()
         self.observe('request_pool')
         return True
+
+    def _submit_required_logo(self, rid, claimed):
+        try:
+            options = self.api.smart_options()
+        except ReplicaError as error:
+            if error.code != 'unavailable':
+                raise
+            self.state.put(rid, {**claimed, 'stage': 'needs_review', 'error_code': error.code,
+                                 'error': '平台换Logo服务不可用，未提交生成：' + str(error)})
+            return None
+        return self.submit_all_logos([rid], options=options)
 
     def submit_translation(self, job_id, item):
         return translate_many(self.api, [job_id], self.checkpoint, item['languages'], source_video=True)
@@ -461,6 +468,8 @@ class RequestRunner(PipelineRunner):
                 continue
             fields = {'执行进度': names.get(value['stage'], '需人工处理'),
                       '执行说明': value.get('error') or value.get('visual_review_message') or value.get('last_message') or ''}
+            if value.get('error') or value['stage'] in UNKNOWN or value['stage'] in {'failed', 'source_failed', 'needs_review'}:
+                fields['执行说明'] = progress_error(value)
             if value.get('job_id'):
                 fields['Replica任务ID'] = value['job_id']
             if value['stage'] == 'verified' and row['fields'].get('需求状态') in {'已验收', '结果返回'}:

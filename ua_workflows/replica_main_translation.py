@@ -113,7 +113,13 @@ class MainTranslationMixin:
             logo=files[0]
             if item.get('existing_logo'):
                 hashes = self.existing_attachment_hashes(rid, item)
-                if sum(x['sha256'] == logo['sha256'] for x in hashes) != 1:
+                fixed = item['existing_logo'].get('fixed_delivery')
+                if fixed:
+                    matches = [x for x in hashes if x['file_token'] == fixed['file_token'] and x['sha256'] == fixed['sha256']]
+                    valid = len(matches) == 1 and logo['sha256'] == fixed['logo_input_sha256']
+                else:
+                    valid = sum(x['sha256'] == logo['sha256'] for x in hashes) == 1
+                if not valid:
                     raise ReplicaError('invalid_media', '表格Logo附件与Replica任务成品不一致或不唯一')
                 value['existing_attachment_hashes'] = hashes
             # The translation action's input=original selects the full current

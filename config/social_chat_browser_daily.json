@@ -122,9 +122,9 @@
   "app_id_registry": "config/social_chat_browser_app_ids.json",
   "schedule": {
     "timezone": "Asia/Shanghai",
-    "time": "05:00",
+    "time": "03:00",
     "automation_id": "automation-3",
-    "kind": "thread_heartbeat"
+    "kind": "project_cron"
   },
   "crawl_start_notice": {
     "enabled": true,
@@ -216,6 +216,10 @@
       "layout": "minimal-v4",
       "destination": "crawl_completion_report",
       "product_groups": "config/afizzy_report_products.json",
+      "competitor_names": {
+        "table_id": "tbl1a2B8y3Ig6clU",
+        "first_target_date": "2026-11-23"
+      },
       "merge_ios_android_for_display_only": true,
       "event": "after_independently_verified_original_ingestion",
       "command": "ua_workflows.afizzy_daily_report",

@@ -13,7 +13,8 @@ import re
 import uuid
 
 from ua_workflows.guangdada_direct import confirmed_relaunch
-from ua_workflows.social_chat_browser_daily import CONFIG, ROOT, TZ, Feishu, load, save, table_url
+from ua_workflows.social_chat_browser_daily import CONFIG, ROOT, TZ, Feishu, load, save, table_url, text_field
+from ua_workflows.social_chat_product_identity import normalize
 
 BUCKETS = (
     'download_failed', 'original_url_missing', 'playable_archived',
@@ -44,9 +45,54 @@ def product_aliases(groups):
     result = {}
     for product in groups['products']:
         for alias in [product['name'], *product['aliases']]:
-            require(alias not in result or result[alias] == product['name'], 'Ambiguous report alias')
-            result[alias] = product['name']
+            key = normalize(alias).casefold()
+            require(key not in result or result[key] == product['name'], f'Ambiguous report alias: {alias}')
+            result[key] = product['name']
     return result
+
+
+def competitor_report_groups(groups, records):
+    configured_aliases = product_aliases(groups)
+    remaining = {product['name']: product for product in groups['products']}
+    competitors = {}
+    for record in records:
+        fields = record['fields']
+        name = text_field(fields.get('竞品名称')).strip()
+        if not name:
+            continue
+        aliases = [alias.strip() for alias in re.split(r'[；;\r\n]+', text_field(fields.get('广告主名称|别名')))
+                   if alias.strip()]
+        aliases.extend(value for field in ('Android App ID', 'iOS App ID')
+                       if (value := text_field(fields.get(field)).strip()))
+        known = {configured_aliases[key] for value in [name, *aliases]
+                 if (key := normalize(value).casefold()) in configured_aliases}
+        require(len(known) <= 1 and name not in competitors, f'Conflicting competitor list entry: {name}')
+        product = {}
+        if known:
+            previous_name = next(iter(known))
+            require(previous_name in remaining, f'Multiple competitor entries for {previous_name}')
+            product = remaining.pop(previous_name)
+            aliases.extend([previous_name, *product['aliases']])
+        competitors[name] = {**product, 'name': name, 'aliases': sorted(set(aliases) - {name})}
+    require(competitors, 'Competitor list has no named records')
+    combined = {**groups, 'products': sorted([*remaining.values(), *competitors.values()], key=lambda p: p['name'])}
+    product_aliases(combined)
+    return combined
+
+
+def report_competitor_names(base, config, target, groups, client):
+    source = config['daily_workflow']['completion_broadcast'].get('competitor_names')
+    if not source or target < source['first_target_date']:
+        return None
+    route = f"bitable/v1/apps/{config['feishu']['app_token']}/tables/{source['table_id']}/records"
+    payload_path = base/'report/payload.json'
+    if payload_path.exists() and (saved := load(payload_path)).get('competitor_names'):
+        snapshot = saved['competitor_names']
+        require(saved['stats']['target_date'] == target and snapshot['source'] == route and
+                digest(snapshot['groups']) == snapshot['sha256'], 'Competitor naming snapshot changed')
+        return snapshot
+    groups = competitor_report_groups(groups, (client or Feishu()).listing(route))
+    return {'source': route, 'groups': groups, 'sha256': digest(groups)}
 
 
 def aggregate(rows, groups):
@@ -60,7 +106,7 @@ def aggregate(rows, groups):
         require(identity not in identities, 'Duplicate target-day creative identity')
         require(row['os'] in ('iOS', 'Android') and row['ad_id'] and row['app'], 'Missing creative identity')
         identities.add(identity)
-        products[aliases.get(row['app'], row['app'])].append(row)
+        products[aliases.get(normalize(row['app']).casefold(), row['app'])].append(row)
 
     def counts(items):
         result = {name: 0 for name in BUCKETS}
@@ -175,7 +221,7 @@ def evidence_rows(base):
     return rows
 
 
-def prepare(base, config):
+def prepare(base, config, *, client=None):
     base = Path(base).resolve()
     require(not (base/'report-receipt.json').exists() and not (base/'report/send-intent.json').exists(), 'Preserve a sent/uncertain report payload')
     result, sync = load(base/'daily-result.json'), load(base/'sync-receipt.json')
@@ -192,12 +238,13 @@ def prepare(base, config):
     require(setting['enabled'] is True and setting['mention_all'] is False, 'Daily broadcast not enabled without mentions')
     require(base.name == target and target >= setting['first_target_date'], 'Use the original authorized target-date directory; no historical backfill')
     groups = load(ROOT/setting['product_groups'])
-    stats = aggregate(rows, groups)
     selected_ids = {r['id'] for r in rows if r['status'] == 'selected'}
     files = validation['files']
     require({r['id'] for r in files} == selected_ids and len(files) == len(selected_ids), 'Verified attachment set differs from selection')
     require(len(files) == result['sync']['verified'] == sync['verified'] and
             {r['record_id'] for r in files} == set(sync['record_ids']), 'Remote record set mismatch')
+    competitor_names = report_competitor_names(base, config, target, groups, client)
+    stats = aggregate(rows, competitor_names['groups'] if competitor_names else groups)
     stats.update(target_date=target, report_date=datetime.now(TZ).date().isoformat(),
                  status=result['status'], scope_sha256=result['scope_sha256'],
                  products_config_sha256=sha(ROOT/setting['product_groups']),
@@ -212,6 +259,8 @@ def prepare(base, config):
     stats['evidence_sha256'] = {name:sha(base/name) for name in names}
     card = build_card(stats, table_url(config))
     payload = {'version': setting['version'], 'stats': stats, 'card': card}
+    if competitor_names:
+        payload['competitor_names'] = competitor_names
     save(base/'report/payload.json', payload)
     save(base/'report/creative-outcomes.json', rows)
     return payload
@@ -324,6 +373,18 @@ def send(base, config, client):
             require(receipt.get('message_id'), 'Unknown send intent cannot be replayed')
             payload = load(payload_path)
             require(digest(payload['card']) == receipt['card_sha256'], 'Sent report payload changed')
+            if receipt.get('status') == 'recorded_by_external_api_ack':
+                ack_path = (base / receipt['external_ack_path']).resolve()
+                require(ack_path.is_relative_to(base) and sha(ack_path) == receipt['external_ack_sha256'],
+                        'External report acknowledgement hash mismatch')
+                ack = load(ack_path)
+                require(ack.get('status') == 'accepted' and
+                        ack.get('message_id') == receipt['message_id'] and
+                        ack.get('chat_id') == receipt['chat_id'] and
+                        ack.get('target_date') == receipt['target_date'] and
+                        ack.get('card_sha256') == receipt['card_sha256'],
+                        'External report acknowledgement mismatch')
+                return receipt
             if receipt.get('status') == 'updated_by_api_ack':
                 ack = load(base/receipt['update_ack_path'])
                 require(ack['message_id'] == receipt['message_id'] and ack['card_sha256'] == receipt['card_sha256'] and ack['status'] == 'accepted', 'Updated card acknowledgement mismatch')
@@ -336,7 +397,7 @@ def send(base, config, client):
                 if (base/name).exists():
                     raise ValueError('Existing legacy report must be reconciled; refusing another daily send')
             require(not (base/'report/send-intent.json').exists(), 'Unknown send intent cannot be replayed')
-            payload = prepare(base, config)
+            payload = prepare(base, config, client=client)
             chat = client.call('GET','im/v1/chats/'+destination['chat_id'])
             require(chat.get('name') == destination['chat_name'] and chat.get('chat_mode') == 'group', 'Configured group identity changed')
             seed = 'afizzy-daily|'+payload['stats']['target_date']+'|'+destination['chat_id']
