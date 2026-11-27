@@ -14,11 +14,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ua_workflows.social_chat_browser_daily import Feishu  # noqa: E402
+from ua_workflows.replica_pool_languages import POOL, PoolFeishu as Feishu, target_languages  # noqa: E402
 
 APP = 'Adz4bj9ECaCCJrsgkj7coheYn3c'
 MAIN = 'tblwhAqPfQoBXK3Q'
-POOL = 'tblKXqqPOYqk3XPd'
 
 ACCEPTED = '已验收'
 TERMINAL = {'结果返回'}
@@ -120,7 +119,7 @@ def main():
                 f = row['fields']
                 status = text(f.get('需求状态'))
                 kind = text(f.get('需求类型'))
-                lang = text(f.get('目标语言（单选）')) or first(f.get('目标语言'))
+                lang = first(target_languages(f))
                 role = text(f.get('换人角色'))
                 lip = bool(f.get('口型优先'))
                 links = link_ids(f.get('关联原素材'))

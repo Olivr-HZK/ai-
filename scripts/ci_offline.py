@@ -15,7 +15,7 @@ TESTS = (
     'test_material_replica', 'test_replica_cli', 'test_replica_assembly', 'test_replica_ad_workflow', 'test_replica_auth_bridge', 'test_replica_pipeline',
     'test_replica_logo_workflow',
     'test_replica_main_table', 'test_replica_main_translation', 'test_replica_main_images',
-    'test_replica_translation', 'test_replica_pool_run', 'test_replica_pool_scheduler', 'test_replica_error_messages',
+    'test_replica_translation', 'test_replica_pool_languages', 'test_replica_pool_run', 'test_replica_pool_scheduler', 'test_replica_error_messages',
     'test_replica_retry_policy', 'test_replica_recovery',
     'test_social_chat_media_orientation', 'test_social_chat_template_history',
     'test_social_chat_feedback_policy', 'test_social_chat_mixed_delivery', 'test_social_chat_media_names',

@@ -25,7 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ua_workflows.social_chat_browser_daily import Feishu  # noqa: E402
+from ua_workflows.replica_pool_languages import POOL, PoolFeishu as Feishu, target_languages  # noqa: E402
 from ua_workflows.social_chat_mixed_delivery import upload  # noqa: E402
 from ua_workflows.replica_studio_api import ReplicaAPI, ReplicaError, media_url  # noqa: E402
 from ua_workflows.replica_cli import Checkpoint  # noqa: E402
@@ -38,7 +38,6 @@ from ua_workflows.replica_pool_scheduler import (  # noqa: E402
 
 APP = 'Adz4bj9ECaCCJrsgkj7coheYn3c'
 MAIN = 'tblwhAqPfQoBXK3Q'
-POOL = 'tblKXqqPOYqk3XPd'
 ROOT = Path('data/replica-pool-run')
 # launchd 的 PATH 很窄，ffmpeg/ffprobe 通常在 Homebrew 目录
 OWNER_OPEN_ID = 'ou_e94416b8d17116481afde4e229147771'  # 霍振堃：异常兜底通知对象
@@ -145,7 +144,7 @@ def fingerprint(fields):
     links = link_ids(fields.get('关联原素材'))
     videos = fields.get('原视频') or []
     refs = fields.get('人物参考图') or []
-    lang = text(fields.get('目标语言（单选）')) or text(fields.get('目标语言'))
+    lang = '、'.join(target_languages(fields))
     ref = tuple((a.get('name'), a.get('size')) for a in refs)
     source = links[0] if len(links) == 1 else (
         f"video:{videos[0].get('name')}:{videos[0].get('size')}" if len(videos) == 1 else '')
@@ -775,13 +774,7 @@ class Runner:
         rid, f = row['record_id'], row['fields']
         name = text(f.get('需求名称'))
         kind = text(f.get('需求类型'))
-        raw = f.get('目标语言') or []
-        if isinstance(raw, str):
-            raw = [raw]
-        langs = [LANG[x] for x in raw if x in LANG]
-        if not langs:
-            one = text(f.get('目标语言（单选）'))
-            langs = [LANG[one]] if one in LANG else []
+        langs = [LANG[name] for name in target_languages(f) if name in LANG]
         lang = langs[0] if langs else ''
         role = text(f.get('换人角色')) or (text(f.get('人物参考图')[0].get('name')).rsplit('.', 1)[0]
                                             if f.get('人物参考图') else '')
