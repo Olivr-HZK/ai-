@@ -564,3 +564,69 @@ def test_delivers_claimed_portrait_after_reference_edit_and_preserves_live_input
     assert row['fields']['人物参考图'][0]['file_token'] == 'new'
     assert runner.attach.call_count == (0 if existing else 1)
     runner.cli.assert_not_called()
+
+
+def test_turkish_uses_default_cta_via_same_account_read_only_fallback(runner):
+    runner.auth_mode = 'browser'
+    runner.api.request.return_value = [{'id': 'builtin_cta_cta', 'size_bytes': 4, 'language': None}]
+    device = Mock()
+    def fetch(api, collection, asset_id, path, *, size):
+        assert (collection, asset_id, size) == ('assembly-assets', 'builtin_cta_cta', 4)
+        if api is runner.api:
+            raise pool.ReplicaError('read_failed', 'browser transport cannot download asset')
+        path.parent.mkdir()
+        path.write_bytes(b'cta!')
+    with patch.object(pool, '_fetch_asset', side_effect=fetch) as download, \
+         patch.object(pool.ReplicaAPI, 'configured', return_value=device) as configured:
+        path, language = runner.cta_for(pool.LANG['土耳其语'])
+    configured.assert_called_once_with(auth_mode='device', expected_account='offline')
+    device.authenticate.assert_called_once_with()
+    assert download.call_count == 2 and path.read_bytes() == b'cta!' and language == 'en'
+
+
+def test_translation_resume_after_cta_failure_reuses_one_generation(runner):
+    row = {'record_id': 'row', 'fields': {'需求名称': '翻译测试'}}
+    path = runner.dir / 'translation-resume/row.json'
+    progress = {'job_id': 'original-job', 'language': 'de'}
+    story = runner.dir / 'story.mp4'
+    story.write_bytes(b'existing translation')
+    final = runner.dir / 'final.mp4'
+    final.write_bytes(b'story plus CTA')
+    runner.translate = Mock(return_value=story)
+    runner.put = Mock()
+    runner.cta_for = Mock(side_effect=pool.ReplicaError('read_failed', 'temporary outage'))
+    runner.assemble = Mock(return_value=final)
+    runner.deliver_swap = Mock()
+    with patch.object(pool.time, 'sleep') as pause:
+        with pytest.raises(pool.ReplicaError, match='片尾下载失败'):
+            runner.finish_pool_translation(row, 'de', path, progress)
+        assert [call.args[0] for call in pause.call_args_list] == [5, 15, 30]
+    assert runner.cta_for.call_count == 4
+    runner.assemble.assert_not_called()
+    runner.deliver_swap.assert_not_called()
+    runner.cta_for.side_effect = None
+    runner.cta_for.return_value = (runner.dir / 'cta.mp4', 'de')
+    runner.finish_pool_translation(row, 'de', path, json.loads(path.read_text()))
+    runner.finish_pool_translation(row, 'de', path, json.loads(path.read_text()))
+    runner.translate.assert_called_once_with('original-job', 'de')
+    runner.assemble.assert_called_once_with(story, runner.dir / 'cta.mp4', 'row')
+    assert runner.deliver_swap.call_count == 2
+
+
+def test_ordinary_translation_reentry_checks_current_language_first(runner):
+    f = {'需求名称': '翻译', '需求类型': '替换语言', '需求状态': '已验收',
+         '复刻状态': '继续执行', '目标语言': ['德语'],
+         '原视频': [{'name': 'source.mp4', 'size': 4, 'file_token': 'source'}]}
+    row = {'record_id': 'row', 'fields': f}
+    path = runner.dir / 'translation-resume/row.json'
+    pool.save_private(path, {'record_id': 'row', 'account_id': 'offline', 'job_id': 'original-job',
+                             'signature': pool.input_signature(row), 'language': 'de'})
+    runner.finish_pool_translation = Mock()
+    runner.duplicate = Mock()
+    runner._run_row(row)
+    runner.finish_pool_translation.assert_called_once()
+    f['目标语言'] = ['法语']
+    with pytest.raises(pool.MultiPersonUnsupported, match='与原翻译任务回执不匹配'):
+        runner._run_row(row)
+    runner.duplicate.assert_not_called()
+    runner.cli.assert_not_called()

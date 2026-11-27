@@ -95,6 +95,10 @@ def _explanation(error, *, stage=None, trusted=False, pool=False, validation=Fal
         outcome, pool_stage = 'manual', 'processing'
         cause = '上次请求或写入是否成功尚未确认'
         action = '保留原任务和成品，仅核对原回执，请勿重复提交'
+    elif has('translation_cta_failed'):
+        outcome, pool_stage = 'manual', 'download'
+        cause = '翻译视频已生成并保存，未能下载拼接所需的片尾'
+        action = '选择「继续执行」可沿用原译制视频补接片尾'
     elif has('shared_swap_failure'):
         outcome, pool_stage = 'manual', 'swap'
         cause = '同一原视频的共享任务已报错，平台失败记录与本行的生成回执不匹配'

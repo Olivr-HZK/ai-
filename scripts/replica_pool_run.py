@@ -19,6 +19,8 @@ import subprocess
 import sys
 import time
 import uuid
+
+import requests
 from urllib.parse import quote
 from contextlib import contextmanager
 from pathlib import Path
@@ -29,6 +31,7 @@ from ua_workflows.replica_pool_languages import POOL, PoolFeishu as Feishu, targ
 from ua_workflows.social_chat_mixed_delivery import upload  # noqa: E402
 from ua_workflows.replica_studio_api import ReplicaAPI, ReplicaError, media_url  # noqa: E402
 from ua_workflows.replica_cli import Checkpoint  # noqa: E402
+from ua_workflows.replica_logo_workflow import _fetch_asset  # noqa: E402
 from ua_workflows.replica_translation import translate_many  # noqa: E402
 from ua_workflows.replica_studio_api import save_private  # noqa: E402
 from ua_workflows.replica_error_messages import CommandFailure, pool_failure  # noqa: E402
@@ -111,7 +114,8 @@ class PlatformRejected(RuntimeError):
 ENV = {**os.environ, 'PATH': '/opt/homebrew/bin:/usr/local/bin:' + os.environ.get('PATH', '/usr/bin:/bin:/usr/sbin:/sbin')}
 PORTRAIT = Path('data/replica-cast-50-20261116/portraits/01.png')
 LANG = {'日语': 'ja', '韩语': 'ko', '英语': 'en', '中文': 'zh', '德语': 'de', '法语': 'fr',
-        '西班牙语': 'es', '葡萄牙语': 'pt', '意大利语': 'it', '俄语': 'ru', '印尼语': 'id', '阿拉伯语': 'ar'}
+        '西班牙语': 'es', '葡萄牙语': 'pt', '意大利语': 'it', '俄语': 'ru', '印尼语': 'id', '阿拉伯语': 'ar',
+        '土耳其语': 'tr'}
 
 
 def text(value):
@@ -167,6 +171,7 @@ class Runner:
         self.expected_signature = None
         self.expected_source_sha = None
         self.active_record = None
+        self.swap_audit = {}
         self.claim_portraits = None
         self.expected_status = None
         self.dir = run_dir
@@ -196,6 +201,8 @@ class Runner:
                 body = None
             if out.returncode == 0:
                 if isinstance(body, dict) and not (body.get('ok') is False and body.get('code') in {'read_failed', 'result_unknown'}):
+                    if checkpoint is None and args[0] in {'upload', 'download'}:
+                        self.ck = Checkpoint(self.ck.path, self.auth['account_id'])
                     return body
             diagnostic = self.dir / 'errors' / (uuid.uuid4().hex + '.json')
             save_private(diagnostic, {'at': time.time(), 'command': list(args), 'returncode': out.returncode,
@@ -455,6 +462,7 @@ class Runner:
 
     def translate(self, job_id, lang, mode='original'):
         trim = {'remove_cta': True, 'remove_gameplay': False} if mode == 'original' else None
+        self.check_claim()
         result = translate_many(self.api, [job_id], self.ck, [lang], parts=('text', 'voice'),
                                 input_mode=mode, trim=trim)
         res = result['results'][0]
@@ -471,7 +479,57 @@ class Runner:
             raise RuntimeError('翻译超时')
         got = self.cli('download', job_id, '--step', 'translation', '--languages', lang,
                        '--output-dir', str(self.dir / 'translations'))
-        return Path(got['results'][0]['path'])
+        videos = [item for item in got['results'] if item.get('ok') and item.get('kind') == 'video'
+                  and item.get('id') == job_id and item.get('language') == lang]
+        if len(videos) != 1:
+            raise ReplicaError('invalid_media', '未找到唯一匹配原任务和目标语言的翻译视频')
+        return Path(videos[0]['path'])
+
+    def finish_pool_translation(self, row, lang, path, progress):
+        rid, f = row['record_id'], row['fields']
+        job = progress['job_id']
+        self.swap_audit.update(job_id=job, language=lang)
+        final_info = progress.get('final')
+        if final_info:
+            final = self.translation_file(final_info)
+        else:
+            story_info = progress.get('story')
+            if not story_info:
+                story = self.translate(job, lang)
+                progress['story'] = {'path': str(story.resolve()), 'sha256': hashlib.sha256(story.read_bytes()).hexdigest()}
+                save_private(path, progress)
+            else:
+                story = self.translation_file(story_info)
+            # Save the verified translation before attempting local delivery.
+            self.put(POOL, rid, {'复刻状态': '拼接中', '执行说明': '译制视频已生成，正在下载片尾并拼接。'})
+            self.swap_audit['stage'] = '片尾下载'
+            for delay in (5, 15, 30, None):
+                try:
+                    cta, cta_lang = self.cta_for(lang)
+                    break
+                except (ReplicaError, requests.RequestException) as error:
+                    temporary = isinstance(error, requests.RequestException) or error.code in {
+                        'read_failed', 'rate_limited', 'temporarily_rejected'}
+                    if not temporary or delay is None:
+                        raise ReplicaError('translation_cta_failed', '已生成的翻译视频已保存，片尾下载失败') from error
+                    self.put(POOL, rid, {'执行说明': '译制视频已生成，片尾暂时无法下载，正在重试。'})
+                    time.sleep(delay)
+            self.swap_audit['stage'] = '翻译成品拼接'
+            final = self.assemble(story, cta, rid[-8:])
+            progress.update(final={'path': str(final.resolve()), 'sha256': hashlib.sha256(final.read_bytes()).hexdigest()},
+                            cta_language=cta_lang)
+            save_private(path, progress)
+        self.swap_audit['stage'] = '翻译成品回填'
+        name = text(f.get('需求名称'))
+        self.deliver_swap(rid, [final], [f'{name}.mp4'],
+                          f'复用任务 {job[:8]} 的译制视频，已接上 {progress["cta_language"]} 片尾')
+        print('  done', name, '->', final)
+
+    def translation_file(self, saved):
+        path = Path(saved['path'])
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != saved['sha256']:
+            raise MultiPersonUnsupported('已有译制文件与记录的哈希不符，请核对原任务和成品')
+        return path
 
     def job_state(self, key):
         path = self.dir / 'jobs' / f'{key}.json'
@@ -645,16 +703,22 @@ class Runner:
         return job, out, story_end, src_lang, extra
 
     def cta_for(self, lang):
-        from ua_workflows.replica_studio_api import BASE_URL
-        rows = self.api.session.get(BASE_URL + '/api/assembly-assets', timeout=(15, 45)).json()
+        rows = self.api.request('GET', '/api/assembly-assets')
         want = f'builtin_cta_{lang}_cta' if lang else 'builtin_cta_cta'
         asset = next((a for a in rows if a['id'] == want), None) or next(a for a in rows if a['id'] == 'builtin_cta_cta')
         dest = self.dir / 'cta' / (asset['id'] + '.mp4')
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if not dest.exists():
-            resp = self.api.session.get(BASE_URL + asset['url'], timeout=(15, 120))
-            resp.raise_for_status()
-            dest.write_bytes(resp.content)
+        size = asset.get('size_bytes')
+        with self.video_lock('cta-' + asset['id']):
+            if not dest.exists() or (size and dest.stat().st_size != size) or not dest.stat().st_size:
+                try:
+                    _fetch_asset(self.api, 'assembly-assets', asset['id'], dest, size=size)
+                except ReplicaError as error:
+                    if self.auth_mode != 'browser' or error.code != 'read_failed':
+                        raise
+                    # The browser bridge may list assets even when it cannot fetch the media.
+                    device = ReplicaAPI.configured(auth_mode='device', expected_account=self.auth['account_id'])
+                    device.authenticate()
+                    _fetch_asset(device, 'assembly-assets', asset['id'], dest, size=size)
         return dest, asset.get('language') or 'en'
 
     def assemble(self, segment: Path, second: Path, tag, second_start=None):
@@ -735,6 +799,7 @@ class Runner:
 
     # ---------- 主流程 ----------
     def run_row(self, row):
+        self.swap_audit = {'record_id': row['record_id'], 'name': text(row['fields'].get('需求名称'))}
         path = record_lock_path(self.dir, row['record_id'])
         fd = self.claim_fd if self.claim_fd is not None else acquire(path)
         if fd is None:
@@ -742,7 +807,8 @@ class Runner:
             return
         try:
             if self.expected_signature and not self.dry:
-                self.claim_portraits = row['fields'].get('人物参考图') or []
+                self.claim_portraits = (row['fields'].get('人物参考图') or []
+                                        if text(row['fields'].get('需求类型')) == '替换人物' else None)
                 self.active_record = row['record_id']
                 self.expected_status = text(row['fields'].get('复刻状态'))
             if self.claim_fd is not None and os.fstat(fd).st_ino != path.stat().st_ino:
@@ -807,6 +873,17 @@ class Runner:
                                      '执行说明': '；'.join(problems) + '；补齐后把「复刻状态」改成「继续执行」'})
             print('  [blocked]', name, '|', '；'.join(problems))
             return
+        translation_path = self.dir / 'translation-resume' / f'{rid}.json'
+        translation = None
+        if kind == '替换语言' and not self.dry and translation_path.exists():
+            translation = json.loads(translation_path.read_text())
+            if (translation['account_id'] != self.auth['account_id'] or translation['record_id'] != rid
+                    or translation['signature'] != input_signature(row) or translation['language'] != lang):
+                raise MultiPersonUnsupported('当前输入与原翻译任务回执不匹配，请核对原任务')
+            if f.get('复刻结果'):
+                raise MultiPersonUnsupported('本行已有译制附件，请先核对成品写表回执')
+            self.finish_pool_translation(row, lang, translation_path, translation)
+            return
         same = None if kind == '替换人物' and self.redo_unverified else self.duplicate(f)
         if same:
             other, result = same
@@ -815,6 +892,9 @@ class Runner:
                 if proof.get('portrait_policy') != PORTRAIT_POLICY:
                     raise MultiPersonUnsupported('相同需求的历史成品未通过当前参考图顺序校验，请人工确认；不自动复用或重新生成')
             if not self.dry and kind == '替换人物':
+                self.deliver_swap(rid, [], [a['name'] for a in result],
+                                  f'与 {other} 需求完全相同，直接复用已核验的成品', existing=result)
+            elif not self.dry and kind == '替换语言':
                 self.deliver_swap(rid, [], [a['name'] for a in result],
                                   f'与 {other} 需求完全相同，直接复用已核验的成品', existing=result)
             elif not self.dry:
@@ -830,7 +910,10 @@ class Runner:
                 '参考图': refs[0]['name'] if refs else ''}
         if direct:
             if not self.dry:
-                self.put(POOL, rid, {'复刻状态': '换人中', '执行说明': '已领取，正在按当前原视频和参考图核对已有成品。'})
+                if kind == '替换语言':
+                    self.put(POOL, rid, {'复刻状态': '翻译中', '执行说明': '已领取，正在核对原视频和目标语言。'})
+                else:
+                    self.put(POOL, rid, {'复刻状态': '换人中', '执行说明': '已领取，正在按当前原视频和参考图核对已有成品。'})
             source_video = (None if self.dry else
                             self.download(videos[0], self.source_path(videos[0])))
             master = {'path': source_video, 'job_id': None, 'story_end': None, 'reused': False}
@@ -859,12 +942,11 @@ class Runner:
             if lang == src_lang:
                 final, note = master['path'], '目标语言=源语言，视频本身即成品'
             else:
-                story = self.translate(job, lang)
-                self.put(POOL, rid, {'复刻状态': '拼接中'})
-                cta, cta_lang = self.cta_for(lang)
-                final = self.assemble(story, cta, tag)
-                where = '原视频' if direct else '母版'
-                note = f'{where}任务 {job[:8]}… 翻译（text+voice，去 CTA）+ {cta_lang} CTA'
+                translation = {'record_id': rid, 'account_id': self.auth['account_id'], 'signature': input_signature(row),
+                               'job_id': job, 'language': lang}
+                save_private(translation_path, translation)
+                self.finish_pool_translation(row, lang, translation_path, translation)
+                return
         elif kind == '替换人物':
             portraits = [self.download(att, self.dir / 'portraits' /
                                       hashlib.sha256(att['file_token'].encode()).hexdigest()[:16] /
@@ -1007,7 +1089,7 @@ def execute_row(runner, row, plan=False):
         if not plan:
             save_private(runner.dir / 'errors' / (uuid.uuid4().hex + '.json'),
                          {'record_id': row['record_id'], 'at': time.time(), 'error': str(error),
-                          'traceback': traceback.format_exc(), 'display': fields['执行说明']})
+                          **runner.swap_audit, 'traceback': traceback.format_exc(), 'display': fields['执行说明']})
             try:
                 runner.put(POOL, row['record_id'], fields)
             except ClaimReadFailed:
@@ -1335,8 +1417,7 @@ def main():
     api = ReplicaAPI.configured(auth_mode=a.auth_mode, confirm_paid=True); auth = api.authenticate()
     runner = Runner(Path(a.run_dir), feishu, api, auth, dry=a.plan, auth_mode=a.auth_mode,
                     redo_unverified=a.redo_unverified)
-    rows = runner.fe('POST', f'bitable/v1/apps/{APP}/tables/{POOL}/records/search',
-                       params={'page_size': 500, 'user_id_type': 'open_id'}, json={}).get('items', [])
+    rows = pool_rows(runner)
     for row in rows:
         f = row['fields']
         if a.only and row['record_id'] != a.only:
@@ -1345,12 +1426,14 @@ def main():
             continue
         if text(f.get('需求状态')) != '已验收':
             continue
-        if text(f.get('复刻状态')) in {'已完成', '待补充信息', '需人工处理', '失败',
-                                       '换人中', '翻译中', '拼接中', '换Logo中'}:
-            continue  # 已完成/需人工处理/疑似进行中的行都不自动跑，避免重复付费
+        status = text(f.get('复刻状态'))
+        translation_path = runner.dir / 'translation-resume' / f'{row["record_id"]}.json'
+        resume = text(f.get('需求类型')) == '替换语言' and status in {'翻译中', '拼接中'} and translation_path.is_file()
+        if status in {'已完成', '待补充信息', '需人工处理', '失败'} or (status in BUSY and not resume):
+            continue
         print('领取', row['record_id'], text(f.get('需求名称')))
         runner.active_record = None
-        runner.expected_signature = input_signature(row) if text(f.get('需求类型')) == '替换人物' else None
+        runner.expected_signature = input_signature(row) if text(f.get('需求类型')) in {'替换人物', '替换语言'} else None
         execute_row(runner, row, a.plan)
 
 
