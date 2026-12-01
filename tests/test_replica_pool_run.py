@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+from PIL import Image
 
 from scripts import replica_pool_run as pool
 
@@ -112,7 +113,8 @@ def test_gender_map_fallback_and_numeric_role_order(runner):
 def setup_swap(runner):
     video = runner.dir / 'input.mp4'; video.write_bytes(b'offline-video')
     paths = [runner.dir / 'a.png', runner.dir / 'b.png']
-    for i, p in enumerate(paths): p.write_bytes(bytes([i]))
+    for i, p in enumerate(paths):
+        Image.new("RGB", (320, 400), (i, 80, 100)).save(p)
     key = hashlib.sha256(video.read_bytes()).hexdigest()[:16]
     state = {'status': 'analysis_review', 'cast_members': members('female', 'male'),
              'segments': [{'video_file': 'videos/old.mp4', 'end_s': 5}],
@@ -349,7 +351,7 @@ def test_recovery_mismatch_never_uploads_or_submits(runner, change):
     video, paths, key, cp, state = confirmed_recovery(runner)
     if change == 'ticket': state['queue_ticket'] = 'another-task'
     if change == 'portrait_file': state['cast_members'][0]['portrait_file'] = 'another.png'
-    if change == 'reference_sha': paths[0].write_bytes(b'changed bytes')
+    if change == 'reference_sha': Image.new('RGB', (320, 400), 'green').save(paths[0])
     if change == 'unknown':
         record = cp.get('video_swaps', 'offline-job'); record['stage'] = 'unknown'
         cp.put('video_swaps', 'offline-job', record)
@@ -630,3 +632,61 @@ def test_ordinary_translation_reentry_checks_current_language_first(runner):
         runner._run_row(row)
     runner.duplicate.assert_not_called()
     runner.cli.assert_not_called()
+
+
+def test_preflight_upscales_local_copy_and_keeps_dispatch_order(runner):
+    video, paths, _ = setup_swap(runner)
+    Image.new('RGBA', (170, 530), (150, 20, 30, 80)).save(paths[0])
+    original = [p.read_bytes() for p in paths]
+    runner.collect_swap = Mock(return_value='done')
+    runner.put = Mock()
+    runner.active_record = 'row'
+    runner.check_claim = Mock()
+    with patch.object(pool, 'detect_gender', side_effect=['female', 'male']):
+        runner.swap({'path': video}, 'row', paths)
+    calls = [call.args for call in runner.cli.call_args_list if call.args[0] == 'portrait']
+    assert [call[4] for call in calls] == ['C1', 'C2']
+    first = Path(calls[0][2])
+    with Image.open(first) as image:
+        assert image.size == (320, 998)
+        assert image.getpixel((100, 100))[3] == 80
+    assert first != paths[0] and Path(calls[1][2]) == paths[1]
+    assert original == [p.read_bytes() for p in paths]
+    assert runner.preflight_portraits(paths)[0] == [first, paths[1]]
+    note = runner.put.call_args.args[2]['执行说明']
+    assert '第1张参考图「a.png」' in note and '170 × 530 → 320 × 998' in note
+
+
+@pytest.mark.parametrize('invalid', ['broken', 'wrong_extension'])
+def test_later_invalid_reference_prevents_earlier_portrait_upload(runner, invalid):
+    video, paths, _ = setup_swap(runner)
+    Image.new('RGB', (170, 530)).save(paths[0])
+    if invalid == 'broken':
+        paths[1].write_bytes(b'bad image')
+    else:
+        Image.new('RGB', (400, 600)).save(paths[1], format='JPEG')
+    with pytest.raises(pool.MultiPersonUnsupported, match='第2张参考图'):
+        runner.swap({'path': video}, 'row', paths)
+    assert not any(call.args[0] in {'portrait', 'swap'} for call in runner.cli.call_args_list)
+
+
+def test_resume_uses_the_same_resized_upload_bytes(runner):
+    video, paths, _, checkpoint, state = confirmed_recovery(runner)
+    Image.new('RGB', (170, 530)).save(paths[0])
+    scaled = runner.preflight_portraits(paths)[0][0]
+    first = checkpoint.get('portraits', 'offline-job:C1')
+    first['identity'].update(bytes=scaled.stat().st_size, sha256=hashlib.sha256(scaled.read_bytes()).hexdigest())
+    checkpoint.put('portraits', 'offline-job:C1', first)
+    with patch.object(pool, 'detect_gender', side_effect=['female', 'male']):
+        runner.swap({'path': video}, 'row', paths)
+    assert [call.args[0] for call in runner.cli.call_args_list] == ['characters', 'status']
+    assert '320 × 998' in runner.swap_audit['portrait_resizes'][0]
+
+
+def test_preflight_supports_small_landscape_jpeg(runner):
+    path = runner.dir / 'small.jpg'
+    Image.new('RGB', (530, 170), 'blue').save(path)
+    prepared, notes = runner.preflight_portraits([path])
+    with Image.open(prepared[0]) as image:
+        assert image.format == 'PNG' and image.size == (998, 320)
+    assert '530 × 170 → 998 × 320' in notes[0]

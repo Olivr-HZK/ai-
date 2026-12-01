@@ -33,7 +33,9 @@ from ua_workflows.replica_studio_api import ReplicaAPI, ReplicaError, media_url 
 from ua_workflows.replica_cli import Checkpoint  # noqa: E402
 from ua_workflows.replica_logo_workflow import _fetch_asset  # noqa: E402
 from ua_workflows.replica_translation import translate_many  # noqa: E402
-from ua_workflows.replica_studio_api import save_private  # noqa: E402
+from ua_workflows.replica_studio_api import (  # noqa: E402
+    PORTRAIT_MAX_BYTES, PORTRAIT_MIN_SIDE, prepare_portrait, save_private,
+)
 from ua_workflows.replica_error_messages import CommandFailure, pool_failure  # noqa: E402
 from ua_workflows.replica_pool_scheduler import (  # noqa: E402
     PoolScheduler, BUSY, acquire, claimed_row, eligible, input_signature, record_lock_path, group_lock_path,
@@ -142,6 +144,13 @@ def link_ids(value):
                     ids.append(row['record_id'])
         return ids
     return []
+
+def portrait_resize_note(note, resized):
+    if not resized:
+        return note
+    prefix = note.rstrip('。') + '。' if note else ''
+    return prefix + '。'.join(resized) + '。'
+
 
 def fingerprint(fields):
     """同一素材/同一原视频 + 同类型 + 同语言 + 同角色 + 同一张参考图 = 完全相同的需求。"""
@@ -405,6 +414,9 @@ class Runner:
                         == hashlib.sha256(path.read_bytes()).hexdigest()
                         and (old.get('portraits', f'{job}:C{i}') or {}).get('portrait_file') == sources.get(f'C{i}')
                         for i, path in enumerate(portraits, 1))
+                    resized_inputs = old.get('portrait_inputs', job)
+                    if resized_inputs:
+                        same = (resized_inputs == [hashlib.sha256(path.read_bytes()).hexdigest() for path in portraits])
                     if not same:
                         # Historical receipts cannot be assigned to a new input by filename.
                         return f'{tag}-{video}-{ports}'
@@ -418,7 +430,8 @@ class Runner:
         path.write_text(json.dumps({'tag': tag, 'video': video_sha, 'ports': ports_sha, 'job_id': job_id,
                                     'files': [str(f) for f in files], 'at': time.time(),
                                     'sha256': [hashlib.sha256(Path(f).read_bytes()).hexdigest() for f in files],
-                                    'portrait_policy': PORTRAIT_POLICY},
+                                    'portrait_policy': PORTRAIT_POLICY,
+                                    'portrait_resizes': self.swap_audit.get('portrait_resizes', [])},
                                    ensure_ascii=False, indent=1))
 
     def load_result(self, tag, video_sha, ports_sha, portraits=None, *, allow_unknown_gender=False):
@@ -443,6 +456,69 @@ class Runner:
         if rec.get('sha256') and rec['sha256'] != [hashlib.sha256(f.read_bytes()).hexdigest() for f in files]:
             raise MultiPersonUnsupported('已有成品文件校验不符，须从原任务核对恢复，禁止重复生成')
         return rec
+
+    def preflight_portraits(self, portraits):
+        """Validate every image before the first portrait upload."""
+        from PIL import Image, ImageOps
+
+        if not shutil.which('ffprobe', path=ENV['PATH']):
+            raise RuntimeError('缺少 ffprobe，无法校验人物参考图')
+        formats = {'.png': 'PNG', '.jpg': 'JPEG', '.jpeg': 'JPEG', '.webp': 'WEBP'}
+        ready, resized = [], []
+        for i, path in enumerate(portraits, 1):
+            label = f'第{i}张参考图「{path.name}」'
+            expected = formats.get(path.suffix.lower())
+            if not expected or not path.is_file() or not 0 < path.stat().st_size <= PORTRAIT_MAX_BYTES:
+                raise MultiPersonUnsupported(f'{label}必须是有效的 PNG、JPG 或 WebP，大小不能超过 30 MiB')
+            upload_path = path
+            try:
+                with Image.open(path) as probe:
+                    if probe.format != expected:
+                        raise MultiPersonUnsupported(f'{label}的实际格式是 {probe.format}，与文件扩展名不一致')
+                    probe.verify()
+                with Image.open(path) as image:
+                    image.load()
+                    pixels = ImageOps.exif_transpose(image)
+                    width, height = pixels.size
+                    short = min(width, height)
+                    if short < PORTRAIT_MIN_SIDE:
+                        if getattr(image, 'n_frames', 1) != 1:
+                            raise MultiPersonUnsupported(f'{label}尺寸不足且有多个画面，请换一张静态图')
+                        size = tuple(round(n * PORTRAIT_MIN_SIDE / short) for n in pixels.size)
+                        upload_path = self.enlarge_portrait(path, pixels, size)
+                        resized.append(f'{label}已等比例放大：{width} × {height} → {size[0]} × {size[1]} 像素')
+                prepare_portrait(upload_path, env=ENV)
+            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
+                raise MultiPersonUnsupported(f'{label}无法读取或图片已损坏') from error
+            except ReplicaError as error:
+                raise MultiPersonUnsupported(f'{label}未通过上传规格校验，请检查图片格式、尺寸及大小') from error
+            ready.append(upload_path)
+        return ready, resized
+
+    def enlarge_portrait(self, original, image, size):
+        """Store a local copy named by the original bytes, so recovery uses identical upload bytes."""
+        from PIL import Image
+
+        checksum = hashlib.sha256(original.read_bytes()).hexdigest()
+        destination = self.dir / 'portrait-scaled' / checksum / original.with_suffix('.png').name
+        receipt = destination.with_name(destination.name + '.json')
+        with self.video_lock('portrait-scale-' + checksum):
+            if receipt.exists():
+                proof = json.loads(receipt.read_text())
+                if (not destination.is_file() or proof.get('size') != list(size) or
+                        hashlib.sha256(destination.read_bytes()).hexdigest() != proof.get('sha256')):
+                    raise MultiPersonUnsupported(f'参考图「{original.name}」的本地放大副本与原回执不匹配，请核对已有任务')
+                return destination
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            partial = destination.with_suffix('.part')
+            try:
+                pixels = image.convert('RGBA' if 'A' in image.mode or 'transparency' in image.info else 'RGB')
+                pixels.resize(size, Image.Resampling.LANCZOS).save(partial, format='PNG')
+                partial.replace(destination)
+                save_private(receipt, {'size': list(size), 'sha256': hashlib.sha256(destination.read_bytes()).hexdigest()})
+            finally:
+                partial.unlink(missing_ok=True)
+        return destination
 
     def checked_portraits(self, job, portraits, state=None, *, allow_unknown_gender=False):
         cast = self.cli('characters', job)['characters']
@@ -600,7 +676,14 @@ class Runner:
                     f'换人+换语言暂不支持（源语言 {job_src}，目标 {"、".join(wanted)}）；'
                     f'需求池只做原语言换人，翻译请走原视频')
             ports_sig = hashlib.sha256('|'.join(hashlib.sha256(Path(x).read_bytes()).hexdigest() for x in portraits).encode()).hexdigest()[:16]
+            prepared, resized = self.preflight_portraits(portraits)
+            # Role validation still uses the original ordered references.
             mapping = self.checked_portraits(job, portraits, state, allow_unknown_gender=allow_unknown_gender)
+            mapping = dict(zip(mapping, prepared))
+            if resized:
+                self.swap_audit['portrait_resizes'] = resized
+                if self.active_record:
+                    self.put(POOL, self.active_record, {'执行说明': portrait_resize_note('', resized)})
             own = self.dir / 'ck' / f'{tag}.json'
             checkpoint = Checkpoint(own, self.auth['account_id'])
             prior = checkpoint.get('video_swaps', job)
@@ -630,6 +713,8 @@ class Runner:
                     src_lang = ((state.get('translation') or {}).get('source_language') or '')
                     extra = post(job, out, story_end, src_lang) if post else None
                     return job, out, story_end, src_lang, extra
+            if resized:
+                checkpoint.put('portrait_inputs', job, [hashlib.sha256(path.read_bytes()).hexdigest() for path in portraits])
             own.parent.mkdir(parents=True, exist_ok=True)
             for source_id, portrait in mapping.items():
                 try:
@@ -964,8 +1049,9 @@ class Runner:
                                     '-f', 'null', '-'], check=True, timeout=240, env=ENV)
                 if langs and set(langs) != {f.stem.split('-')[-1] for f in files}:
                     raise SwapLanguageUnsupported('已有成品语言与当前目标语言不一致；换人需求仅支持原语言')
-                self.deliver_swap(rid, files, [f'{name}_{f.stem.split("-")[-1]}.mp4' for f in files],
-                                  f'复用本地已生成的成品（任务 {str(done.get("job_id"))[:8]}…）')
+                note = portrait_resize_note(f'复用本地已生成的成品（任务 {str(done.get("job_id"))[:8]}…）',
+                                            done.get('portrait_resizes'))
+                self.deliver_swap(rid, files, [f'{name}_{f.stem.split("-")[-1]}.mp4' for f in files], note)
                 print('  reuse-local', name, '->', [f.name for f in files])
                 return
 
@@ -998,7 +1084,8 @@ class Runner:
             src_lang = src_lang or job_src
             self.put(POOL, rid, {'复刻状态': '拼接中'})
             finals, notes = built
-            note = f'换人任务 {swap_job[:8]}…（{role}）；' + '；'.join(notes)
+            note = portrait_resize_note(f'换人任务 {swap_job[:8]}…（{role}）；' + '；'.join(notes),
+                                        self.swap_audit.get('portrait_resizes'))
             self.deliver_swap(rid, [out for _, out in finals], [f'{name}_{code}.mp4' for code, _ in finals], note)
             self.notify(f, f'【换人完成】{name}\n' + '；'.join(f'{c}.mp4' for c, _ in finals))
             print('  done', name, '->', [str(o) for _, o in finals])
@@ -1085,6 +1172,7 @@ def execute_row(runner, row, plan=False):
         import traceback
         validation = isinstance(error, (SwapLanguageUnsupported, MultiPersonUnsupported))
         outcome, fields = pool_failure(error, validation=validation, rejected=isinstance(error, PlatformRejected))
+        fields['执行说明'] = portrait_resize_note(fields['执行说明'], runner.swap_audit.get('portrait_resizes'))
         print('  ' + fields['复刻状态'], fields['执行说明'], flush=True)
         if not plan:
             save_private(runner.dir / 'errors' / (uuid.uuid4().hex + '.json'),

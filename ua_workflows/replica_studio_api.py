@@ -146,25 +146,29 @@ def portrait_path(path):
     return re.fullmatch(r'/api/jobs/[A-Za-z0-9_-]{1,64}/portrait/[A-Za-z0-9_-]{1,64}', path)
 
 
-def prepare_portrait(path):
+PORTRAIT_MIN_SIDE = 320
+PORTRAIT_MAX_BYTES = 30 * 1024 * 1024
+
+
+def prepare_portrait(path, *, env=None):
     """Read and inspect the exact upload bytes, without resizing or conversion."""
     path = Path(path).expanduser().resolve()
     formats = {'.png': ('png', 'image/png'), '.jpg': ('mjpeg', 'image/jpeg'),
                '.jpeg': ('mjpeg', 'image/jpeg'), '.webp': ('webp', 'image/webp')}
-    if path.suffix.lower() not in formats or not path.is_file() or not 0 < path.stat().st_size <= 30 * 1024 * 1024:
+    if path.suffix.lower() not in formats or not path.is_file() or not 0 < path.stat().st_size <= PORTRAIT_MAX_BYTES:
         raise ReplicaError('invalid_portrait', 'Use a PNG/JPG/WebP image of at most 30 MiB')
     with path.open('rb') as stream:
-        data = stream.read(30 * 1024 * 1024 + 1)
-    if not 0 < len(data) <= 30 * 1024 * 1024:
+        data = stream.read(PORTRAIT_MAX_BYTES + 1)
+    if not 0 < len(data) <= PORTRAIT_MAX_BYTES:
         raise ReplicaError('invalid_portrait', 'Portrait exceeds 30 MiB')
     try:
         probe = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
                                 '-show_entries', 'stream=codec_name,width,height', '-of', 'json', '-i', 'pipe:0'],
-                               input=data, capture_output=True, timeout=20, check=True)
+                               input=data, capture_output=True, timeout=20, check=True, env=env)
         stream = json.loads(probe.stdout)['streams'][0]
         width, height = stream['width'], stream['height']
         if (stream['codec_name'] != formats[path.suffix.lower()][0] or
-                type(width) is not int or type(height) is not int or min(width, height) < 320):
+                type(width) is not int or type(height) is not int or min(width, height) < PORTRAIT_MIN_SIDE):
             raise ValueError('Invalid image dimensions or encoding')
     except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError):
         raise ReplicaError('invalid_portrait', 'Image must match its PNG/JPG/WebP extension and have a short side of at least 320 pixels; ffprobe is required') from None
