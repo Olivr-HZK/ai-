@@ -110,6 +110,13 @@ def test_gender_map_fallback_and_numeric_role_order(runner):
     assert result['C10'] == Path('9.png')
 
 
+def media_response(content):
+    response = MagicMock(status_code=200, headers={'Content-Length': str(len(content))})
+    response.__enter__.return_value = response
+    response.iter_content.return_value = [content]
+    return response
+
+
 def setup_swap(runner):
     video = runner.dir / 'input.mp4'; video.write_bytes(b'offline-video')
     paths = [runner.dir / 'a.png', runner.dir / 'b.png']
@@ -120,9 +127,68 @@ def setup_swap(runner):
              'segments': [{'video_file': 'videos/old.mp4', 'end_s': 5}],
              'translation': {'source_language': 'en'}}
     runner.api.job.return_value = state
-    runner.cli.return_value = {'characters': state['cast_members'][::-1]}
+    def cli(*args, checkpoint=None, **kwargs):
+        if args[0] == 'swap':
+            state['queue_ticket'] = 'ticket'
+            for c in state['cast_members']:
+                c['portrait_file'] = 'references/' + c['source_id'] + '.png'
+            pool.Checkpoint(checkpoint, 'offline').put('video_swaps', args[1], {
+                'stage': 'confirmed', 'receipt': {'id': args[1], 'queue_ticket': 'ticket'},
+                'portraits': {c['source_id']: c['portrait_file'] for c in state['cast_members']}})
+        return {'characters': state['cast_members'][::-1]}
+    runner.cli.side_effect = cli
     runner.save_job(key, {'job_id': 'offline-job'})
     return video, paths, key
+
+
+def test_new_pool_portraits_pair_by_gender_in_either_attachment_order(runner):
+    video, paths, _ = setup_swap(runner)
+    row = {'record_id': 'rec-pair', 'fields': {}}
+    state = runner.api.job.return_value
+    with patch.object(pool, 'detect_gender', side_effect=['male', 'female']):
+        assert runner.reviewed_portraits(row, 'offline-job', state, paths, approved=False) == {
+            'C2': paths[0], 'C1': paths[1],
+        }
+    assert not (runner.dir / 'cast-reviews' / 'rec-pair.json').exists()
+
+
+def test_three_roles_pause_then_bind_reviewed_order_and_refresh_changed_analysis(runner):
+    _, paths, _ = setup_swap(runner)
+    state = {'cast_members': [members('female', 'male', 'male')[i] for i in (0, 2, 1)],
+             'analysis': {'gemini': {'on_screen_characters': [
+                 {'id': 'C2', 'appearance': 'White beard and red coat',
+                  'face_intervals': [{'start_s': 2.4}]},
+                 {'id': 'C3', 'appearance': 'Dark hair'},
+             ]}}}
+    row = {'record_id': 'rec-review', 'fields': {}}
+    with pytest.raises(pool.CastInputNeeded) as wait:
+        runner.reviewed_portraits(row, 'offline-job', state, [], approved=True)
+    listing = wait.value.listing
+    assert listing.index('第 2 张') < listing.index('White beard and red coat') < listing.index('第 3 张')
+    assert '首次露脸 2.4 秒' in listing
+    row['fields'][pool.CAST_FIELD] = [{'text': listing, 'type': 'text'}]
+    portraits = [*paths, runner.dir / 'c.png']
+    with pytest.raises(pool.CastInputNeeded):
+        runner.reviewed_portraits(row, 'offline-job', state, portraits, approved=False)
+    with patch.object(pool, 'detect_gender', side_effect=['female', '', 'male']):
+        assert runner.reviewed_portraits(row, 'offline-job', state, portraits, approved=True) == {
+            'C1': portraits[0], 'C2': portraits[1], 'C3': portraits[2],
+        }
+    with pytest.raises(pool.CastInputNeeded) as reanalyzed:
+        runner.reviewed_portraits(row, 'different-job', state, portraits, approved=True)
+    assert reanalyzed.value.listing == listing
+
+
+def test_new_pool_waits_before_uploading_or_reuploading_a_terminal_source(runner):
+    video, paths, _ = setup_swap(runner)
+    state = runner.api.job.return_value
+    state.update(status='error', cast_members=members('female', 'male', 'male'))
+    row = {'record_id': 'rec-wait', 'fields': {}}
+    runner.upload_swap_source = Mock()
+    with pytest.raises(pool.CastInputNeeded):
+        runner.swap({'path': video}, 'row', paths, cast_row=row)
+    runner.upload_swap_source.assert_not_called()
+    runner.cli.assert_not_called()
 
 
 @pytest.mark.parametrize('allow_unknown_gender', [False, True])
@@ -145,9 +211,7 @@ def test_wrong_order_blocks_before_upload_generation_download_or_post(runner, ca
 @pytest.mark.parametrize('gender,approved', [('female', False), ('', True)])
 def test_fixed_order_uploads_exact_role_mapping_then_submits_once(runner, gender, approved):
     video, paths, key = setup_swap(runner)
-    response = MagicMock(); response.__enter__.return_value = response
-    response.content = b'offline-result'
-    runner.api.session.get.return_value = response
+    runner.api.session.get.return_value = media_response(b'offline-result')
     with patch.object(pool, 'detect_gender', side_effect=[gender, 'male']):
         runner.swap({'path': video}, 'row', paths, allow_unknown_gender=approved)
     uploads = [c for c in runner.cli.call_args_list if c.args[0] == 'portrait']
@@ -209,8 +273,7 @@ def test_explicit_redo_validates_and_never_replays_unknown(runner, unknown):
     runner.redo_unverified = True
     if unknown:
         pool.Checkpoint(runner.dir / 'ck/row.json', 'offline').put('video_swaps', 'offline-job', {'stage': unknown})
-    response = MagicMock(); response.__enter__.return_value = response; response.content = b'result'
-    runner.api.session.get.return_value = response
+    runner.api.session.get.return_value = media_response(b'result')
     with patch.object(pool, 'detect_gender', side_effect=['female', 'male']):
         if unknown:
             with pytest.raises(pool.MultiPersonUnsupported, match='回执未知'):
@@ -329,8 +392,7 @@ def confirmed_recovery(runner):
         cp.put('portraits', 'offline-job:' + c['source_id'], {'stage': 'portrait_uploaded',
                'portrait_file': c['portrait_file'], 'identity': {'bytes': p.stat().st_size,
                'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}})
-    response = MagicMock(); response.__enter__.return_value = response; response.content = b'new-result'
-    runner.api.session.get.return_value = response
+    runner.api.session.get.return_value = media_response(b'new-result')
     runner.recover_confirmed = True
     return video, paths, key, cp, state
 
@@ -365,8 +427,7 @@ def test_recovery_mismatch_never_uploads_or_submits(runner, change):
 def test_recovery_before_first_generation_can_submit_once(runner):
     video, paths, key = setup_swap(runner)
     runner.recover_confirmed = True
-    response = MagicMock(); response.__enter__.return_value = response; response.content = b'result'
-    runner.api.session.get.return_value = response
+    runner.api.session.get.return_value = media_response(b'result')
     with patch.object(pool, 'detect_gender', side_effect=['female', 'male']):
         runner.swap({'path': video}, 'row', paths)
     assert sum(c.args[0] == 'swap' for c in runner.cli.call_args_list) == 1
@@ -568,6 +629,123 @@ def test_delivers_claimed_portrait_after_reference_edit_and_preserves_live_input
     runner.cli.assert_not_called()
 
 
+def test_partial_segment_read_timeout_retries_original_ticket_and_keeps_source_locked(runner):
+    video, paths, key, cp, state = confirmed_recovery(runner)
+    checkpoint = cp.path.read_bytes()
+    interrupted = media_response(b'partial')
+    def interrupted_read(size):
+        yield b'partial'
+        raise pool.requests.ConnectionError('Read timed out')
+    interrupted.iter_content.side_effect = interrupted_read
+    runner.api.session.get.side_effect = [interrupted, media_response(b'complete')]
+    runner.active_record = 'row'
+    runner.check_claim = Mock()
+    runner.put = Mock()
+    def during_backoff(seconds):
+        assert seconds == 15
+        fd = pool.acquire(runner.dir / 'locks' / (key + '.lock'))
+        assert fd is None
+        assert not (runner.dir / 'swaps/row-raw.mp4').exists()
+    with patch.object(pool, 'detect_gender', side_effect=['female', 'male']), patch.object(pool, 'time', Mock(sleep=during_backoff)):
+        _, out, *_ = runner.swap({'path': video}, 'row', paths)
+    assert out.read_bytes() == b'complete'
+    assert runner.api.session.get.call_args_list[0] == runner.api.session.get.call_args_list[1]
+    assert [c.args[0] for c in runner.cli.call_args_list] == ['characters', 'status']
+    runner.put.assert_called_once()
+    assert cp.path.read_bytes() == checkpoint
+    assert not list(out.parent.glob('*.part'))
+
+
+@pytest.mark.parametrize('changed', ['before_retry', 'during_download', 'before_write'])
+def test_changed_ticket_at_each_delivery_boundary_stops_result(runner, changed):
+    _, _, key, cp, state = confirmed_recovery(runner)
+    def change(*args):
+        state['queue_ticket'] = 'someone-else'
+    if changed == 'before_retry':
+        runner.api.session.get.side_effect = pool.requests.Timeout()
+        with patch.object(pool.time, 'sleep', side_effect=change), pytest.raises(pool.MultiPersonUnsupported):
+            runner.collect_swap('offline-job', 'row', None, {}, key, 'ports')
+        assert runner.api.session.get.call_count == 1
+    elif changed == 'during_download':
+        def stream(size):
+            yield b'new-result'
+            change()
+        runner.api.session.get.return_value.iter_content.side_effect = stream
+        with pytest.raises(pool.MultiPersonUnsupported):
+            runner.collect_swap('offline-job', 'row', None, {}, key, 'ports')
+        assert not (runner.dir / 'swaps/row-raw.mp4').exists()
+    else:
+        _, out, *_ = runner.collect_swap('offline-job', 'row', None, {}, key, 'ports')
+        runner.attach = Mock(return_value=[{'file_token': 'uploaded'}])
+        runner.put = Mock()
+        change()
+        with pytest.raises(pool.MultiPersonUnsupported):
+            runner.deliver_swap('row', [out], ['result.mp4'], '已完成')
+        runner.put.assert_not_called()
+    assert runner.swap_audit['queue_ticket'] == 'ticket' and runner.swap_audit['observed_ticket'] == 'someone-else'
+
+
+def test_download_outage_exhausts_only_gets_and_preserves_old_file(runner):
+    _, _, key, cp, _ = confirmed_recovery(runner)
+    out = runner.dir / 'swaps/row-raw.mp4'
+    out.parent.mkdir(); out.write_bytes(b'old')
+    runner.api.session.get.side_effect = pool.requests.Timeout()
+    with patch.object(pool.time, 'sleep') as sleep, pytest.raises(RuntimeError) as exc:
+        runner.collect_swap('offline-job', 'row', None, {}, key, 'ports')
+    assert [c.args[0] for c in sleep.call_args_list] == [15, 30, 60]
+    assert runner.api.session.get.call_count == 4 and out.read_bytes() == b'old'
+    assert pool.pool_failure(exc.value)[1]['复刻状态'] == '需人工处理'
+    assert '平台已生成' in pool.pool_failure(exc.value)[1]['执行说明']
+    runner.cli.assert_not_called()
+
+
+def test_multi_segment_delivery_fetches_only_the_verified_combined_story(runner):
+    _, _, key, _, state = confirmed_recovery(runner)
+    state.update(segments=[{'video_file': 'videos/first.mp4', 'end_s': 20.0},
+                           {'video_file': 'videos/second.mp4', 'end_s': 35.2}],
+                 final_file='combined/latest/final.mp4', completed_videos=[{'file': 'combined/older/final.mp4'}])
+    with pytest.raises(RuntimeError, match='多段结果'):
+        runner.collect_swap('offline-job', 'row', None, {}, key, 'ports')
+    runner.api.session.get.assert_not_called()
+    state['completed_videos'].append({'file': state['final_file']})
+    runner.api.session.get.return_value = media_response(b'combined-story')
+    _, out, story_end, *_ = runner.collect_swap('offline-job', 'row', None, {}, key, 'ports')
+    assert '/files/combined/latest/final.mp4?download=1' in runner.api.session.get.call_args.args[0]
+    assert out.read_bytes() == b'combined-story' and story_end == 35.2
+
+
+def test_missing_ticket_cannot_fetch_shared_segment_or_reupload_after_cache_loss(runner):
+    video, paths, key, cp, _ = confirmed_recovery(runner)
+    runner.save_job(key, {})
+    with pytest.raises(pool.MultiPersonUnsupported):
+        runner.swap({'path': video}, 'row', paths)
+    runner.cli.assert_not_called()
+    with pytest.raises(pool.MultiPersonUnsupported):
+        runner.collect_swap('offline-job', 'different-row', None, {}, key, 'ports')
+    runner.api.session.get.assert_not_called()
+
+
+def test_cached_generation_uses_local_receipt_even_when_shared_job_has_advanced(runner):
+    _, _, key, cp, state = confirmed_recovery(runner)
+    _, out, *_ = runner.collect_swap('offline-job', 'row', None, {}, key, 'ports')
+    runner.save_result('row', key, 'ports', 'offline-job', [out])
+    state['queue_ticket'] = 'next-run'
+    assert runner.load_result('row', key, 'ports')['generation']['queue_ticket'] == 'ticket'
+    cp.put('video_swaps', 'offline-job', {'stage': 'confirmed', 'receipt': {'id': 'offline-job', 'queue_ticket': 'wrong'}})
+    with pytest.raises(pool.MultiPersonUnsupported):
+        runner.load_result('row', key, 'ports')
+
+
+def test_generation_for_another_record_cannot_upload_or_write(runner):
+    _, _, key, _, _ = confirmed_recovery(runner)
+    _, out, *_ = runner.collect_swap('offline-job', 'row', None, {}, key, 'ports')
+    runner.attach, runner.put = Mock(), Mock()
+    with pytest.raises(pool.MultiPersonUnsupported):
+        runner.deliver_swap('another-record', [out], ['wrong.mp4'], '完成')
+    runner.attach.assert_not_called()
+    runner.put.assert_not_called()
+
+
 def test_turkish_uses_default_cta_via_same_account_read_only_fallback(runner):
     runner.auth_mode = 'browser'
     runner.api.request.return_value = [{'id': 'builtin_cta_cta', 'size_bytes': 4, 'language': None}]
@@ -634,6 +812,56 @@ def test_ordinary_translation_reentry_checks_current_language_first(runner):
     runner.cli.assert_not_called()
 
 
+@pytest.mark.parametrize('cached', [True, False])
+@pytest.mark.parametrize('unsafe', [None, 'unknown', 'ticket-mismatch'])
+def test_failed_shared_swap_replaces_upload_once_without_overwriting_receipts(runner, cached, unsafe):
+    video, portraits, key = setup_swap(runner)
+    failed = {'status': 'error', 'queue_ticket': 'previous-ticket', 'last_action': 'videos',
+              'step_states': {'analysis': 'done'}, 'dashboard': {'running': False}}
+    ready = runner.api.job.return_value
+    runner.api.job.side_effect = lambda job: failed if job == 'offline-job' else ready
+    if not cached:
+        (runner.dir / 'jobs' / f'{key}.json').unlink()
+    old_upload = pool.Checkpoint(runner.dir / 'ck' / f'{key}.json', 'offline')
+    original_path = str(video.resolve())
+    old_upload.put('uploads', hashlib.sha256(original_path.encode()).hexdigest(), {
+        'stage': 'uploaded', 'ids': ['offline-job'], 'request_id': 'old-upload',
+        'identity': {'path': original_path, 'name': video.name, 'bytes': video.stat().st_size,
+                     'sha256': pool.sha256_file(video), 'variants': 1, 'character': '', 'auto_analyze': True}
+    })
+    old_bytes = old_upload.path.read_bytes()
+    old_row = pool.Checkpoint(runner.dir / 'ck/previous-row.json', 'offline')
+    old_row.put('video_swaps', 'offline-job', {
+        'stage': 'unknown' if unsafe == 'unknown' else 'confirmed',
+        'receipt': {'id': 'offline-job', 'queue_ticket': 'different' if unsafe == 'ticket-mismatch' else 'previous-ticket'}})
+    previous_bytes = old_row.path.read_bytes()
+
+    def cli(*args, checkpoint=None, **kwargs):
+        if args[0] == 'upload':
+            job = 'offline-job' if checkpoint == old_upload.path else 'replacement-job'
+            return {'results': [{'ids': [job]}]}
+        return {'characters': ready['cast_members']}
+
+    runner.cli.side_effect = cli
+    runner.collect_swap = Mock(return_value='new-result')
+    with patch.object(pool, 'detect_gender', side_effect=['female', 'male']):
+        if unsafe:
+            with pytest.raises(RuntimeError, match='shared_swap_failure'):
+                runner.swap({'path': video}, 'new-row', portraits)
+        else:
+            assert runner.swap({'path': video}, 'new-row', portraits) == 'new-result'
+    upload_paths = [c.kwargs['checkpoint'].name for c in runner.cli.call_args_list if c.args[0] == 'upload']
+    expected = [] if cached else [f'{key}.json']
+    if not unsafe:
+        expected.append(f'{key}-after-offline-job.json')
+    assert upload_paths == expected
+    assert len([c for c in runner.cli.call_args_list if c.args[0] == 'swap']) == int(not unsafe)
+    if not unsafe:
+        assert runner.job_state(key)['job_id'] == 'replacement-job'
+    assert old_row.path.read_bytes() == previous_bytes
+    assert old_upload.path.read_bytes() == old_bytes
+
+
 def test_preflight_upscales_local_copy_and_keeps_dispatch_order(runner):
     video, paths, _ = setup_swap(runner)
     Image.new('RGBA', (170, 530), (150, 20, 30, 80)).save(paths[0])
@@ -690,3 +918,58 @@ def test_preflight_supports_small_landscape_jpeg(runner):
     with Image.open(prepared[0]) as image:
         assert image.format == 'PNG' and image.size == (998, 320)
     assert '530 × 170 → 998 × 320' in notes[0]
+
+
+@pytest.mark.parametrize('mode', ['original', 'dialogue_only', 'needs_audio_review'])
+def test_new_swap_upload_automatically_checks_audio(runner, monkeypatch, mode):
+    source = runner.dir / 'source.mp4'
+    source.write_bytes(b'original video')
+    source_sha = pool.sha256_file(source)
+    entry = runner.dir / 'audio-cache' / source_sha / 'verified-policy'
+    entry.mkdir(parents=True)
+    prepared = entry / 'swap_input.mp4'
+    prepared.write_bytes(source.read_bytes() if mode == 'original' else b'verified speech track video')
+    monkeypatch.setitem(pool.ENV, 'REPLICA_POOL_AUDIO_PYTHON', '/isolated/bin/python')
+    monkeypatch.setitem(pool.ENV, 'REPLICA_POOL_AUDIO_WHISPER', '/weights/whisper')
+    monkeypatch.setitem(pool.ENV, 'REPLICA_POOL_AUDIO_DEMUCS', '/weights/demucs')
+    receipt = {'status': 'ready', 'directory': str(entry), 'source_sha256': source_sha,
+               'prepared_sha256': pool.sha256_file(prepared), 'validation': {'audio_preflight': mode}}
+    returncode = 0
+    if mode == 'needs_audio_review':
+        returncode = 2
+        receipt = {'status': mode, 'code': 'unexpected_vocals', 'message': '疑似歌词', 'windows_seconds': [[3, 4]]}
+    work = Mock(return_value=subprocess.CompletedProcess([], returncode, json.dumps(receipt), ''))
+    monkeypatch.setattr(pool.subprocess, 'run', work)
+    checkpoint = runner.dir / 'source-upload.json'
+    runner.cli.return_value = {'results': [{'ids': ['job-1']}]}
+    if mode == 'needs_audio_review':
+        runner.run_row = lambda row: runner.upload_swap_source(source, checkpoint)
+        runner.put = Mock()
+        assert pool.execute_row(runner, {'record_id': 'rec-audio', 'fields': {}}) == 'manual'
+        assert runner.put.call_args.args[-1]['复刻状态'] == '需人工处理'
+        assert '3–4 秒' in runner.put.call_args.args[-1]['执行说明']
+        runner.cli.assert_not_called()
+    else:
+        assert runner.upload_swap_source(source, checkpoint) == 'job-1'
+        want = prepared if mode == 'dialogue_only' else source
+        runner.cli.assert_called_once_with('upload', str(want), '--yes', checkpoint=checkpoint)
+    assert '--auto' in work.call_args.args[0]
+    assert source.read_bytes() == b'original video'
+
+
+def test_existing_upload_intent_reuses_exact_audio_input_after_policy_change(runner, monkeypatch):
+    source = runner.dir / 'source.mp4'
+    source.write_bytes(b'original video')
+    prepared = runner.dir / 'audio-cache' / pool.sha256_file(source) / 'earlier-policy' / 'swap_input.mp4'
+    prepared.parent.mkdir(parents=True)
+    prepared.write_bytes(b'previously uploaded processed video')
+    checkpoint = runner.dir / 'source-upload.json'
+    pool.Checkpoint(checkpoint, 'offline').put('uploads', 'existing', {
+        'stage': 'upload_unknown', 'identity': {'path': str(prepared), 'sha256': pool.sha256_file(prepared)}
+    })
+    runner.prepare_swap_audio = Mock()
+    runner.cli.return_value = {'results': [{'ids': ['job-1']}]}
+    monkeypatch.setitem(pool.ENV, 'REPLICA_POOL_AUDIO_PYTHON', '/new/audio/python')
+    assert runner.upload_swap_source(source, checkpoint) == 'job-1'
+    runner.prepare_swap_audio.assert_not_called()
+    runner.cli.assert_called_once_with('upload', str(prepared), '--yes', checkpoint=checkpoint)

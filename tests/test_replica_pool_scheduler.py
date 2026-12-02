@@ -97,6 +97,26 @@ def test_same_source_next_row_starts_after_result_delivery(setup):
     assert [r['record_id'] for r, _ in launched] == ['a1', 'b', 'a2']
 
 
+def test_cast_input_wait_releases_source_and_later_claims_current_attachments(setup):
+    scheduler, rows, launched, *_ = setup
+    tick(scheduler)
+    first = rows[0]['fields']
+    first['复刻状态'] = pool.WAITING_FOR_CAST_INPUT
+    launched[0][1].finish()
+    tick(scheduler)
+    assert [r['record_id'] for r, _ in launched] == ['a1', 'b', 'a2']
+    first['人物参考图'] = [{'file_token': 'new-order', 'name': 'updated.png', 'size': 5}]
+    tick(scheduler)
+    assert len(launched) == 3
+    first['复刻状态'] = '继续执行'
+    rows[1]['fields']['复刻状态'] = '已完成'
+    launched[2][1].finish()
+    tick(scheduler)
+    assert launched[3][0]['record_id'] == 'a1'
+    assert launched[3][1].admission['portraits'] == first['人物参考图']
+    assert not launched[3][1].admission['recover']
+
+
 def test_active_scan_accepts_new_video_without_waiting_for_running_video(setup):
     scheduler, rows, launched, *_ = setup
     del rows[1:]
@@ -517,3 +537,32 @@ def test_connection_outage_explained_once_without_changing_user_selection(tmp_pa
         pool.explain_connection_wait(tmp_path, claim)
     assert reader.put.call_count == 1
     assert current['fields']['复刻状态'] == '继续执行' and '60 秒' in current['fields']['执行说明']
+
+
+def test_wait_note_names_blocker_once_and_preserves_other_slots(setup):
+    scheduler, rows, launched, *_ = setup
+    notes = []
+    def report(record, note):
+        notes.append((record['record_id'], note))
+        record['fields']['执行说明'] = note
+    scheduler.report_wait = report
+    tick(scheduler, 6)
+    assert notes == [('a2', '同源排队：与「a1」使用同一原视频，等待该记录回填完成。')]
+    assert [r['record_id'] for r, _ in launched] == ['a1', 'b']
+    rows[0]['fields']['复刻状态'] = '已完成'; launched[0][1].finish()
+    tick(scheduler)
+    assert launched[-1][0]['record_id'] == 'a2'
+
+
+def test_queue_note_preserves_concurrent_input_or_status_edits(tmp_path):
+    from copy import deepcopy
+    r = row('waiting')
+    reader = Mock(dir=tmp_path)
+    for field, value in [('复刻状态', '已完成'), ('需求状态', '修改中'), ('人物参考图', []), ('执行说明', '人工说明')]:
+        current = deepcopy(r['fields']); current[field] = value
+        reader.record.return_value = current
+        pool.report_wait(reader, r, '同源排队：等待')
+    reader.put.assert_not_called()
+    reader.record.return_value = r['fields']
+    pool.report_wait(reader, r, '同源排队：等待')
+    reader.put.assert_called_once_with(pool.POOL, 'waiting', {'执行说明': '同源排队：等待'})

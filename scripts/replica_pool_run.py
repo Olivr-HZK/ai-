@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import uuid
+from tempfile import TemporaryDirectory
 
 import requests
 from urllib.parse import quote
@@ -29,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ua_workflows.replica_pool_languages import POOL, PoolFeishu as Feishu, target_languages  # noqa: E402
 from ua_workflows.social_chat_mixed_delivery import upload  # noqa: E402
-from ua_workflows.replica_studio_api import ReplicaAPI, ReplicaError, media_url  # noqa: E402
+from ua_workflows.replica_studio_api import ReplicaAPI, ReplicaError, identifier, media_url  # noqa: E402
 from ua_workflows.replica_cli import Checkpoint  # noqa: E402
 from ua_workflows.replica_logo_workflow import _fetch_asset  # noqa: E402
 from ua_workflows.replica_translation import translate_many  # noqa: E402
@@ -37,8 +38,12 @@ from ua_workflows.replica_studio_api import (  # noqa: E402
     PORTRAIT_MAX_BYTES, PORTRAIT_MIN_SIDE, prepare_portrait, save_private,
 )
 from ua_workflows.replica_error_messages import CommandFailure, pool_failure  # noqa: E402
+from ua_workflows.replica_audio import matches_prepared_dialogue, restore_bgm, verified_audio_cache  # noqa: E402
+from ua_workflows.replica_audio_local import AudioReviewRequired  # noqa: E402
+from ua_workflows.replica_pool_state import sha256_file  # noqa: E402
 from ua_workflows.replica_pool_scheduler import (  # noqa: E402
-    PoolScheduler, BUSY, acquire, claimed_row, eligible, input_signature, record_lock_path, group_lock_path,
+    PoolScheduler, BUSY, WAITING_FOR_CAST_INPUT, acquire, claimed_row, eligible, input_signature,
+    record_lock_path, group_lock_path,
 )
 
 APP = 'Adz4bj9ECaCCJrsgkj7coheYn3c'
@@ -50,6 +55,7 @@ OWNER_OPEN_ID = 'ou_e94416b8d17116481afde4e229147771'  # 霍振堃：异常兜�
 
 GENDER_MODEL = None
 PORTRAIT_POLICY = 'upload-order-gender-v1'
+CAST_FIELD = '人物列表与特征'
 
 
 def detect_gender(path):
@@ -83,6 +89,16 @@ class SwapLanguageUnsupported(RuntimeError):
 
 class MultiPersonUnsupported(RuntimeError):
     """参考图数量、顺序或性别无法通过校验，需要人工处理。"""
+
+
+class CastInputNeeded(RuntimeError):
+    def __init__(self, listing, reason):
+        super().__init__(reason)
+        self.listing = listing
+
+
+class CastAnalysisEmpty(RuntimeError):
+    pass
 
 
 class ClaimReadFailed(RuntimeError):
@@ -344,11 +360,10 @@ class Runner:
     def cast_line(self, cast):
         return '、'.join(f"{c['source_id']}={c.get('source_name') or '?'}（{c.get('source_gender') or '未知'}）" for c in cast)
 
-    def map_portraits(self, cast, portraits, genders=None, *, allow_unknown_gender=False):
-        """上传第 N 张对应 CN，人工确认只放行无法识别性别的参考图。"""
+    @staticmethod
+    def ordered_cast(cast):
         if not cast:
             raise MultiPersonUnsupported('视频未识别出角色，无法校验参考图，请人工处理')
-        zh = {'male': '男', 'female': '女'}
 
         def num(item):
             found = re.fullmatch(r'C([1-9]\d*)', item.get('source_id', ''))
@@ -359,6 +374,13 @@ class Runner:
         ordered = sorted(cast, key=num)
         if [num(c) for c in ordered] != list(range(1, len(ordered) + 1)):
             raise MultiPersonUnsupported('角色编号重复或不连续，无法校验参考图顺序，请人工处理')
+        return ordered
+
+    def map_portraits(self, cast, portraits, genders=None, *, allow_unknown_gender=False,
+                      confirmed_cast=False, detected=None):
+        """Validate reference count, order, and known gender. Keep manual confirmation explicit."""
+        ordered = self.ordered_cast(cast)
+        zh = {'male': '男', 'female': '女'}
         if len(portraits) != len(ordered):
             raise MultiPersonUnsupported(
                 f'视频识别出 {len(ordered)} 个角色，需要 {len(ordered)} 张参考图（当前 {len(portraits)} 张），请补齐后改成「继续执行」')
@@ -370,9 +392,10 @@ class Runner:
             want = (genders or {}).get(person['source_id']) or (person.get('source_gender') or '').lower()
             expected.append(f'第{i}张={person["source_id"]} {zh.get(want, "未知")}')
             if want not in zh:
-                bad.append(f'第{i}个角色 {person["source_id"]} 性别未知，无法核对参考图')
+                if not confirmed_cast:
+                    bad.append(f'第{i}个角色 {person["source_id"]} 性别未知，无法核对参考图')
                 continue
-            got = detect_gender(path)
+            got = detect_gender(path) if detected is None else detected[i - 1]
             if got not in zh:
                 unknown.append(f'第{i}张 {path.name} 识别不出性别，应为{zh[want]}（{person["source_id"]}）')
             elif want != got:
@@ -409,11 +432,12 @@ class Runner:
                     if not sources or any(not (old.get('portraits', f'{job}:{sid}') or {}).get('identity', {}).get('sha256')
                                           for sid in sources):
                         raise MultiPersonUnsupported('原生成回执待核对，无法确认已有片段对应的原视频和参考图')
-                    same = len(sources) == len(portraits) and all(
-                        (old.get('portraits', f'{job}:C{i}') or {}).get('identity', {}).get('sha256')
+                    roles = old.get('portrait_roles', job) or [f'C{i}' for i in range(1, len(portraits) + 1)]
+                    same = len(sources) == len(portraits) == len(roles) and set(roles) == set(sources) and all(
+                        (old.get('portraits', f'{job}:{sid}') or {}).get('identity', {}).get('sha256')
                         == hashlib.sha256(path.read_bytes()).hexdigest()
-                        and (old.get('portraits', f'{job}:C{i}') or {}).get('portrait_file') == sources.get(f'C{i}')
-                        for i, path in enumerate(portraits, 1))
+                        and (old.get('portraits', f'{job}:{sid}') or {}).get('portrait_file') == sources[sid]
+                        for sid, path in zip(roles, portraits))
                     resized_inputs = old.get('portrait_inputs', job)
                     if resized_inputs:
                         same = (resized_inputs == [hashlib.sha256(path.read_bytes()).hexdigest() for path in portraits])
@@ -430,7 +454,7 @@ class Runner:
         path.write_text(json.dumps({'tag': tag, 'video': video_sha, 'ports': ports_sha, 'job_id': job_id,
                                     'files': [str(f) for f in files], 'at': time.time(),
                                     'sha256': [hashlib.sha256(Path(f).read_bytes()).hexdigest() for f in files],
-                                    'portrait_policy': PORTRAIT_POLICY,
+                                    'portrait_policy': PORTRAIT_POLICY, 'generation': dict(self.swap_audit),
                                     'portrait_resizes': self.swap_audit.get('portrait_resizes', [])},
                                    ensure_ascii=False, indent=1))
 
@@ -444,8 +468,27 @@ class Runner:
             return None
         if rec.get('video') != video_sha or rec.get('ports') != ports_sha:
             return None
-        if portraits is not None:
+        checkpoint = Checkpoint(self.dir / 'ck' / f'{tag}.json', self.auth['account_id'])
+        recorded_roles = checkpoint.get('portrait_roles', rec['job_id'])
+        if portraits is not None and not recorded_roles:
             self.checked_portraits(rec['job_id'], portraits, allow_unknown_gender=allow_unknown_gender)
+        generation = rec.get('generation') or {}
+        if generation.get('queue_ticket'):
+            prior = checkpoint.get('video_swaps', rec['job_id']) or {}
+            receipt = prior.get('receipt') or {}
+            if (generation['tag'] != tag or generation.get('job_id') != rec['job_id']
+                    or (self.active_record and generation.get('record_id') != self.active_record)
+                    or prior.get('stage') != 'confirmed' or receipt.get('id') != rec['job_id']
+                    or receipt.get('queue_ticket') != generation['queue_ticket']):
+                raise MultiPersonUnsupported('已有成品与本行生成回执不匹配，请核对原任务')
+            if recorded_roles and portraits is not None:
+                saved_hashes = checkpoint.get('portrait_inputs', rec['job_id'])
+                if not saved_hashes:
+                    saved_hashes = [(checkpoint.get('portraits', f"{rec['job_id']}:{sid}") or {})
+                                    .get('identity', {}).get('sha256') for sid in recorded_roles]
+                if (len(recorded_roles) != len(portraits) or set(recorded_roles) != set(prior.get('portraits') or {})
+                        or saved_hashes != [hashlib.sha256(path.read_bytes()).hexdigest() for path in portraits]):
+                    raise MultiPersonUnsupported('已有成品的参考图绑定回执不匹配，请核对原任务')
         if rec.get('portrait_policy') != PORTRAIT_POLICY:
             if self.redo_unverified:
                 return None
@@ -526,6 +569,58 @@ class Runner:
         genders = {person.get('source_id'): (person.get('source_gender') or '').lower()
                    for person in (state.get('cast_members') or [])}
         return self.map_portraits(cast, portraits, genders, allow_unknown_gender=allow_unknown_gender)
+
+    def reviewed_portraits(self, row, job, state, portraits, *, approved):
+        if not state.get('cast_members'):
+            raise CastAnalysisEmpty('原视频分析已结束，平台未识别到可替换的人物，请人工核对原视频。')
+        cast = self.ordered_cast(state['cast_members'])
+        genders = [(role.get('source_gender') or '').lower() for role in cast]
+        raw = ((state.get('analysis') or {}).get('gemini') or {}).get('on_screen_characters') or []
+        analyzed = {role['id']: role for role in raw if isinstance(role, dict) and 'id' in role}
+        lines = []
+        for i, (role, gender) in enumerate(zip(cast, genders), 1):
+            sid = role['source_id']
+            detail = analyzed.get(sid, {})
+            name = role.get('source_name') or detail.get('name') or sid
+            appearance = detail.get('appearance') or role.get('source_appearance') or '平台未提供外貌描述'
+            times = [span['start_s'] for span in detail.get('face_intervals') or []
+                     if isinstance(span, dict) and isinstance(span.get('start_s'), (int, float))]
+            face = f' · 首次露脸 {min(times):g} 秒' if times else ''
+            label = {'male': '男', 'female': '女'}.get(gender, '性别未确认')
+            lines.append(f'第 {i} 张 · {name}（{label}）{face}\n{" ".join(str(appearance).split())}')
+        listing = '\n\n'.join(lines)
+        path = self.dir / 'cast-reviews' / (identifier(row['record_id']) + '.json')
+        saved = json.loads(path.read_text()) if path.exists() else {}
+        snapshot = {'job_id': job, 'roles': [role['source_id'] for role in cast], 'listing': listing}
+        cell = row['fields'].get(CAST_FIELD)
+        current_listing = (''.join(part.get('text', '') for part in cell if isinstance(part, dict))
+                           if isinstance(cell, list) else text(cell))
+        confirmed = approved and saved.get('snapshot') == snapshot and current_listing == listing
+
+        if len(cast) == 1 and len(portraits) == 1 and (not saved or confirmed):
+            try:
+                return self.map_portraits(cast, portraits, allow_unknown_gender=approved,
+                                          confirmed_cast=confirmed)
+            except MultiPersonUnsupported as error:
+                if confirmed or genders[0] not in {'female', 'male'}:
+                    reason = str(error)
+                else:
+                    raise
+        elif len(cast) == 2 and set(genders) == {'female', 'male'} and len(portraits) == 2 and not saved:
+            by_gender = dict(zip(genders, snapshot['roles']))
+            detected = [detect_gender(path) for path in portraits]
+            if set(detected) == set(by_gender):
+                return {by_gender[gender]: portrait for gender, portrait in zip(detected, portraits)}
+            reason = '两张参考图无法明确按一男一女自动匹配'
+        elif confirmed:
+            try:
+                return self.map_portraits(cast, portraits, allow_unknown_gender=True, confirmed_cast=True)
+            except MultiPersonUnsupported as error:
+                reason = str(error)
+        else:
+            reason = f'识别到 {len(cast)} 个角色，需要确认参考图对应关系'
+        save_private(path, {'snapshot': snapshot})
+        raise CastInputNeeded(listing, reason)
 
     def portrait_ready(self, job_id, source_id, timeout=60):
         deadline = time.time() + timeout
@@ -627,92 +722,197 @@ class Runner:
             finally:
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
+    def receipt_matches(self, job, state, prior, stage):
+        receipt = (prior or {}).get('receipt') or {}
+        ticket = receipt.get('queue_ticket')
+        self.swap_audit.update(job_id=job, queue_ticket=ticket,
+                               observed_ticket=state.get('queue_ticket'), stage=stage)
+        return bool(ticket and prior.get('stage') == 'confirmed' and receipt.get('id') == job
+                    and ticket == state.get('queue_ticket'))
+
     def failed_swap(self, job, tag, state):
         prior = Checkpoint(self.dir / 'ck' / (tag + '.json'), self.auth['account_id']).get('video_swaps', job) or {}
-        ticket = (prior.get('receipt') or {}).get('queue_ticket')
+        matches = self.receipt_matches(job, state, prior, '平台失败')
         if prior.get('stage') in {'intent', 'unknown'}:
             return MultiPersonUnsupported('本行的生成回执未知，请核对原任务')
-        if (not ticket or prior.get('stage') != 'confirmed' or prior['receipt'].get('id') != job
-                or ticket != state.get('queue_ticket')):
+        if not matches:
             return RuntimeError('shared_swap_failure：共享视频任务报错，未找到属于本行的对应生成回执')
         return PlatformRejected(str(state.get('error') or state.get('message') or '原任务生成失败'))
 
-    def swap(self, master, tag, portraits, post=None, languages=None, *, allow_unknown_gender=False):
+    def shared_swap_is_terminal(self, job, state):
+        ticket = state.get('queue_ticket')
+        if (not ticket or state.get('last_action') != 'videos'
+                or (state.get('step_states') or {}).get('analysis') != 'done'
+                or state.get('retrying') or (state.get('dashboard') or {}).get('running')):
+            return False
+        confirmed = 0
+        for path in (self.dir / 'ck').glob('*.json'):
+            prior = (json.loads(path.read_text()).get('video_swaps') or {}).get(job)
+            if not prior:
+                continue
+            if prior.get('stage') != 'confirmed':
+                return False
+            receipt = prior.get('receipt') or {}
+            if receipt.get('id') == job and receipt.get('queue_ticket') == ticket:
+                confirmed += 1
+        return confirmed == 1
+
+    def upload_swap_source(self, source, checkpoint):
+        source = Path(source).resolve()
+        # Upload receipts are keyed by exact path. Preserve the original path
+        # and bytes of any previous intent, including across audio upgrades.
+        uploads = Checkpoint(checkpoint, self.auth['account_id']).data.get('uploads', {})
+        source_sha = sha256_file(source)
+        cache = self.dir.resolve() / 'audio-cache'
+        if uploads:
+            if len(uploads) != 1:
+                raise MultiPersonUnsupported('换人上传回执对应多个文件，请先核对原任务')
+            identity = next(iter(uploads.values())).get('identity') or {}
+            if not identity.get('path') or not identity.get('sha256'):
+                raise MultiPersonUnsupported('换人上传回执缺少原文件身份，请先核对原任务')
+            saved = Path(identity['path']).resolve()
+            if ((saved != source and not saved.is_relative_to(cache / source_sha))
+                    or not saved.is_file() or sha256_file(saved) != identity['sha256']):
+                raise MultiPersonUnsupported('换人上传回执与原文件不匹配，请先核对原任务')
+            source = saved
+        elif ENV.get('REPLICA_POOL_AUDIO_PYTHON'):
+            source = self.prepare_swap_audio(source, source_sha, cache)
+        if source.is_relative_to(cache / source_sha):
+            self.swap_audit['audio_job_input'] = {'path': str(source), 'master_sha256': source_sha,
+                                                  'sha256': sha256_file(source)}
+        result = self.cli('upload', str(source), '--yes', checkpoint=checkpoint)
+        return result['results'][0]['ids'][0]
+
+    def prepare_swap_audio(self, source, source_sha, cache):
+        whisper, demucs = (ENV.get(key) for key in ('REPLICA_POOL_AUDIO_WHISPER', 'REPLICA_POOL_AUDIO_DEMUCS'))
+        if not whisper or not demucs:
+            raise AudioReviewRequired('runtime_unavailable', '换人音频处理环境尚未配齐，请检查 Mini 的模型配置。')
+        command = [ENV['REPLICA_POOL_AUDIO_PYTHON'], str(Path(__file__).with_name('replica_pool_audio.py').resolve()),
+                   'prepare', '--auto', '--source', str(source), '--cache-dir', str(cache), '--whisper-model', whisper]
+        reviewed = self.dir / 'audio-reviewed' / f'{source_sha}.wav'
+        command += ['--reviewed-vocals', str(reviewed)] if reviewed.is_file() else ['--demucs-checkpoint', demucs]
+        try:
+            with self.video_lock('audio-worker'):
+                result = subprocess.run(command, capture_output=True, text=True, timeout=600,
+                                        env={**ENV, 'HF_HUB_OFFLINE': '1'})
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise AudioReviewRequired('runtime_unavailable', '换人音频检查未完成，请检查 Mini 音频进程。') from error
+        if result.returncode not in {0, 2}:
+            self.swap_audit['audio_error'] = result.stderr[-2000:]
+            raise AudioReviewRequired('runtime_unavailable', '换人音频检查失败，请检查 Mini 音频日志。')
+        try:
+            receipt = json.loads(result.stdout)
+            if result.returncode == 2 and receipt['status'] == 'needs_audio_review':
+                raise AudioReviewRequired(receipt['code'], receipt['message'], windows=receipt['windows_seconds'])
+            mode = receipt['validation']['audio_preflight']
+            if receipt['status'] != 'ready' or receipt['source_sha256'] != source_sha or mode not in {'original', 'dialogue_only'}:
+                raise ValueError('Audio receipt does not match this source')
+            prepared = (Path(receipt['directory']) / 'swap_input.mp4').resolve()
+            if not prepared.is_relative_to(cache / source_sha) or sha256_file(prepared) != receipt['prepared_sha256']:
+                raise ValueError('Prepared media does not match its receipt')
+            if mode == 'original' and (receipt['prepared_sha256'] != source_sha or sha256_file(source) != source_sha):
+                raise ValueError('Original media changed during preparation')
+        except AudioReviewRequired:
+            raise
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise AudioReviewRequired('receipt_mismatch', '换人音频检查回执与本条原视频不匹配，请核对后继续。') from error
+        self.swap_audit['audio_preflight'] = mode
+        if self.active_record and mode == 'dialogue_only':
+            self.put(POOL, self.active_record, {'执行说明': '已自动去除检测到的配乐并核对口播，开始上传换人副本。'})
+        return source if mode == 'original' else prepared
+
+    def swap(self, master, tag, portraits, post=None, languages=None, *, allow_unknown_gender=False, cast_row=None):
         """同一视频共用一个任务：第一次分析+换人，之后换参考图并 force_new 重新生成。"""
         key = hashlib.sha256(Path(master['path']).read_bytes()).hexdigest()[:16]
         with self.video_lock(key):
             cache = self.job_state(key)
             job = cache.get('job_id')
-            force = False
-            if job:
+            owned = Checkpoint(self.dir / 'ck' / f'{tag}.json', self.auth['account_id'])
+            paid = owned.data.get('video_swaps') or {}
+            if paid and job not in paid and (not cast_row or not job):
+                raise MultiPersonUnsupported('原生成回执与当前任务不一致，停止恢复，未重新提交')
+            source_checkpoints = self.dir / 'ck'
+            if not job:
+                job = self.upload_swap_source(master['path'], source_checkpoints / f'{key}.json')
+                cache = {'job_id': job, 'swaps': 0, 'analysis_pending': True}
+                if self.swap_audit.get('audio_job_input'):
+                    cache['audio_job_input'] = self.swap_audit.pop('audio_job_input')
+            state = self.api.job(job)
+            # A terminal task can still supply a role list. Stop for confirmation
+            # before re-uploading this source or acting on an older billing receipt.
+            if cast_row and state.get('cast_members') and (state.get('status') in {'error', 'interrupted'}
+                                                            or (paid and job not in paid)):
+                self.reviewed_portraits(cast_row, job, state, portraits, approved=allow_unknown_gender)
+            if paid and job not in paid:
+                raise MultiPersonUnsupported('原生成回执与当前任务不一致，停止恢复，未重新提交')
+            if state.get('status') in {'error', 'interrupted'}:
+                if paid or not self.shared_swap_is_terminal(job, state):
+                    raise self.failed_swap(job, tag, state)
+                # Keep the old upload and all paid receipts. The replacement has a
+                # stable journal so a crash or unknown upload cannot cause replay.
+                retired = job
+                replacement = source_checkpoints / f'{key}-after-{identifier(retired)}.json'
+                job = self.upload_swap_source(master['path'], replacement)
+                if job == retired:
+                    raise RuntimeError('替换共享任务仍返回原失败任务，停止提交')
+                cache = {'job_id': job, 'swaps': 0, 'analysis_pending': True, 'retired_job': retired}
+                if self.swap_audit.get('audio_job_input'):
+                    cache['audio_job_input'] = self.swap_audit.pop('audio_job_input')
+                self.save_job(key, cache)
+                print('  已隔离其他记录的失败任务，沿用新上传回执', retired, job, flush=True)
+            if cache.get('analysis_pending'):
+                self.cli('status', job, '--wait-for', 'analysis', '--timeout', '1500', '--interval', '6')
+                cache.pop('analysis_pending')
+                self.save_job(key, cache)
                 state = self.api.job(job)
                 if state.get('status') in {'error', 'interrupted'}:
-                    # 任务已失败：清掉缓存，下次重新建任务，而不是一直撞同一个错误
-                    cache_path = self.dir / 'jobs' / f'{key}.json'
-                    error = self.failed_swap(job, tag, state)
-                    if not isinstance(error, MultiPersonUnsupported):
-                        cache_path.unlink(missing_ok=True)
-                    raise error
-                # 片段里已经有人物的视频，就一定要 force_new 重新生成，不能捡别人的结果
-                force = any(bool(seg.get('video_file')) for seg in (state.get('segments') or []))
-            if not job:
-                up = self.cli('upload', str(master['path']), '--yes', checkpoint=self.dir / 'ck' / f'{key}.json')
-                job = up['results'][0]['ids'][0]
-                try:
-                    self.cli('status', job, '--wait-for', 'analysis', '--timeout', '1500', '--interval', '6')
-                except CommandFailure:
-                    state = self.api.job(job)
-                    if (state.get('status') in {'error', 'interrupted'}
-                            and (state.get('step_states') or {}).get('analysis') == 'done'):
-                        raise self.failed_swap(job, tag, state)
-                    raise
-                cache = {'job_id': job, 'swaps': 0}
-                self.save_job(key, cache)
-            state = self.api.job(job)
+                    raise self.failed_swap(job, tag, state)
+            force = any(bool(seg.get('video_file')) for seg in (state.get('segments') or []))
             job_src = ((state.get('translation') or {}).get('source_language') or '')
             wanted = [code for code in (languages or []) if code]
             if job_src and wanted and any(code != job_src for code in wanted):
                 raise SwapLanguageUnsupported(
                     f'换人+换语言暂不支持（源语言 {job_src}，目标 {"、".join(wanted)}）；'
                     f'需求池只做原语言换人，翻译请走原视频')
+            own = self.dir / 'ck' / f'{tag}.json'
+            checkpoint = Checkpoint(own, self.auth['account_id'])
+            prior = checkpoint.get('video_swaps', job)
+            recovering = prior and (self.recover_confirmed or prior.get('stage') == 'confirmed')
+            original_roles = checkpoint.get('portrait_roles', job) if recovering else None
+            if cast_row and not recovering:
+                if prior and prior.get('stage') in {'intent', 'unknown'}:
+                    raise MultiPersonUnsupported('上次生成回执未知，只能只读核对原任务，禁止重新提交')
+                mapping = self.reviewed_portraits(cast_row, job, state, portraits, approved=allow_unknown_gender)
+                prepared, resized = self.preflight_portraits(portraits)
+            else:
+                prepared, resized = self.preflight_portraits(portraits)
+                if original_roles:
+                    if len(original_roles) != len(portraits) or len(set(original_roles)) != len(original_roles):
+                        raise MultiPersonUnsupported('原生成的参考图绑定记录不匹配，停止恢复，未重新提交')
+                    mapping = dict(zip(original_roles, portraits))
+                else:
+                    mapping = self.checked_portraits(job, portraits, state, allow_unknown_gender=allow_unknown_gender)
             ports_sig = hashlib.sha256('|'.join(hashlib.sha256(Path(x).read_bytes()).hexdigest() for x in portraits).encode()).hexdigest()[:16]
-            prepared, resized = self.preflight_portraits(portraits)
-            # Role validation still uses the original ordered references.
-            mapping = self.checked_portraits(job, portraits, state, allow_unknown_gender=allow_unknown_gender)
             mapping = dict(zip(mapping, prepared))
             if resized:
                 self.swap_audit['portrait_resizes'] = resized
                 if self.active_record:
                     self.put(POOL, self.active_record, {'执行说明': portrait_resize_note('', resized)})
-            own = self.dir / 'ck' / f'{tag}.json'
-            checkpoint = Checkpoint(own, self.auth['account_id'])
-            prior = checkpoint.get('video_swaps', job)
             if prior and prior.get('stage') in {'intent', 'unknown'}:
                 raise MultiPersonUnsupported('上次生成回执未知，只能只读核对原任务，禁止重新提交')
-            if prior and (self.recover_confirmed or prior.get('stage') == 'confirmed'):
+            if recovering:
                 self.check_recovery(job, state, mapping, prior, checkpoint)
                 print('  恢复原生成，仅查询', tag, job, flush=True)
-                self.cli('status', job, '--wait-for', 'swap', '--timeout', '3600', '--interval', '15', timeout=3700)
+                self.wait_swap(job, tag)
                 return self.collect_swap(job, tag, post, cache, key, ports_sig)
             same_request = cache.get('last_tag') == tag and cache.get('last_ports') == ports_sig
             legacy = cache.get('portrait_policy') != PORTRAIT_POLICY
             if same_request and legacy and not self.redo_unverified:
                 raise MultiPersonUnsupported('历史换人片段未通过当前参考图顺序校验，请人工确认；不自动复用或重新生成')
             if same_request and not legacy:
-                # 这条需求上次已经生成过（可能只是写回失败），直接复用现成片段，不再花钱
-                state = self.api.job(job)
-                seg = (state.get('segments') or [])[0] if state.get('segments') else {}
-                if seg.get('video_file') and state.get('status') not in {'generating', 'error'}:
-                    out = self.dir / 'swaps' / f'{tag}-raw.mp4'
-                    out.parent.mkdir(parents=True, exist_ok=True)
-                    url = media_url(f'/api/jobs/{job}/files/{quote(seg["video_file"])}?download=1', job)
-                    with self.api.session.get(url, stream=True, timeout=(15, 300), allow_redirects=False) as r:
-                        r.raise_for_status()
-                        out.write_bytes(r.content)
-                    story_end = (state.get('source_story') or {}).get('story_end_s') or seg.get('end_s')
-                    src_lang = ((state.get('translation') or {}).get('source_language') or '')
-                    extra = post(job, out, story_end, src_lang) if post else None
-                    return job, out, story_end, src_lang, extra
+                raise MultiPersonUnsupported('历史片段缺少本行生成回执，保留已有成品，请人工核对')
+            if cast_row:
+                checkpoint.put('portrait_roles', job, list(mapping))
             if resized:
                 checkpoint.put('portrait_inputs', job, [hashlib.sha256(path.read_bytes()).hexdigest() for path in portraits])
             own.parent.mkdir(parents=True, exist_ok=True)
@@ -729,7 +929,6 @@ class Runner:
                         raise RuntimeError(f'{source_id} 参考图上传未生效')
             try:
                 self.cli('swap', job, '--yes', *(['--force-new'] if force else []), checkpoint=own)
-                self.cli('status', job, '--wait-for', 'swap', '--timeout', '3600', '--interval', '15', timeout=3700)
             except (ClaimChanged, ClaimReadFailed):
                 raise
             except RuntimeError:
@@ -737,12 +936,22 @@ class Runner:
                 if state.get('status') in {'error', 'interrupted'}:
                     raise self.failed_swap(job, tag, state)
                 raise
+            self.wait_swap(job, tag)
             return self.collect_swap(job, tag, post, cache, key, ports_sig)
 
+    def wait_swap(self, job, tag):
+        try:
+            self.cli('status', job, '--wait-for', 'swap', '--timeout', '3600', '--interval', '15', timeout=3700)
+        except CommandFailure as error:
+            state = self.api.job(job)
+            if state.get('status') in {'error', 'interrupted'}:
+                raise self.failed_swap(job, tag, state) from error
+            self.verified_segment(job, tag, '核对轮询结果', state=state)
+            if state.get('status') != 'completed':
+                raise RuntimeError('已保留本行生成回执，暂未确认生成完成，请核对原任务') from error
+
     def check_recovery(self, job, state, mapping, prior, checkpoint):
-        receipt = prior.get('receipt') or {}
-        if (prior.get('stage') != 'confirmed' or receipt.get('id') != job
-                or not receipt.get('queue_ticket') or receipt['queue_ticket'] != state.get('queue_ticket')):
+        if not self.receipt_matches(job, state, prior, '恢复生成'):
             raise MultiPersonUnsupported('原生成回执与当前任务不一致，停止恢复，未重新提交')
         current = {c['source_id']: c.get('portrait_file') for c in state.get('cast_members', [])}
         if current != prior.get('portraits') or set(mapping) != set(current):
@@ -755,37 +964,122 @@ class Runner:
                     or identity.get('bytes') != path.stat().st_size):
                 raise MultiPersonUnsupported(f'{sid} 原参考图回执不匹配，停止恢复，未重新提交')
 
-    def collect_swap(self, job, tag, post, cache, key, ports_sig):
-        state = self.api.job(job)
+    def verified_segment(self, job, tag, stage, *, state=None):
+        if state is None:
+            state = self.api.job(job)
         if state.get('status') in {'error', 'interrupted'}:
             raise self.failed_swap(job, tag, state)
+        prior = Checkpoint(self.dir / 'ck' / f'{tag}.json', self.auth['account_id']).get('video_swaps', job)
+        current = {c['source_id']: c.get('portrait_file') for c in state.get('cast_members', [])}
+        if (not self.receipt_matches(job, state, prior, stage) or not current
+                or current != prior.get('portraits')):
+            raise MultiPersonUnsupported('生成完成时任务回执或角色图已变化，保留原回执，请人工核对')
         if state.get('status') in {'generating', 'queued', 'processing'} or (state.get('dashboard') or {}).get('running'):
             raise RuntimeError('原生成尚未完成，不能回填旧片段')
-        prior = Checkpoint(self.dir / 'ck' / f'{tag}.json', self.auth['account_id']).get('video_swaps', job)
-        if prior:
-            current = {c['source_id']: c.get('portrait_file') for c in state.get('cast_members', [])}
-            receipt = prior.get('receipt') or {}
-            if (prior.get('stage') != 'confirmed' or receipt.get('id') != job
-                    or not receipt.get('queue_ticket') or receipt['queue_ticket'] != state.get('queue_ticket')
-                    or current != prior.get('portraits')):
-                raise MultiPersonUnsupported('生成完成时任务回执或角色图已变化，保留原回执，请人工核对')
-        seg = (state.get('segments') or [])[0]
-        if not seg.get('video_file'):
+        segments = state.get('segments') or []
+        if not segments or any(not segment.get('video_file') for segment in segments):
             raise RuntimeError('生成结果没有片段文件')
-        story_end = (state.get('source_story') or {}).get('story_end_s') or seg.get('end_s')
-        src_lang = ((state.get('translation') or {}).get('source_language') or '')
-        url = media_url(f'/api/jobs/{job}/files/{quote(seg["video_file"])}?download=1', job)
+        if len(segments) == 1:
+            filename = segments[0]['video_file']
+        else:
+            filename = state.get('final_file')
+            if not filename or not any(version.get('file') == filename
+                                       for version in state.get('completed_videos') or []):
+                raise RuntimeError('平台的多段结果尚无已确认的合并视频')
+        return (state['queue_ticket'], filename,
+                (state.get('source_story') or {}).get('story_end_s') or segments[-1].get('end_s'),
+                (state.get('translation') or {}).get('source_language') or '')
+
+    def collect_swap(self, job, tag, post, cache, key, ports_sig):
+        original = self.verified_segment(job, tag, '下载前核验')
+        ticket, filename, story_end, src_lang = original
+        url = media_url(f'/api/jobs/{job}/files/{quote(filename)}?download=1', job)
         out = self.dir / 'swaps' / f'{tag}-raw.mp4'
         out.parent.mkdir(parents=True, exist_ok=True)
-        with self.api.session.get(url, stream=True, timeout=(15, 300), allow_redirects=False) as r:
-            r.raise_for_status()
-            out.write_bytes(r.content)
-        extra = post(job, out, story_end, src_lang) if post else None
+        partial = out.with_suffix('.mp4.part')
+        for attempt, delay in enumerate((15, 30, 60, None)):
+            self.check_claim()
+            try:
+                if attempt and self.verified_segment(job, tag, '重试下载') != original:
+                    raise MultiPersonUnsupported('原生成回执与当前任务不一致，停止下载')
+                self.swap_audit.update(stage='成品下载', attempt=attempt + 1)
+                with self.api.session.get(url, stream=True, timeout=(15, 300), allow_redirects=False) as response:
+                    if response.status_code != 200:
+                        response.raise_for_status()
+                        raise RuntimeError('下载成品未返回完整文件')
+                    with partial.open('wb') as stream:
+                        for block in response.iter_content(1024 * 1024):
+                            stream.write(block)
+                    length = response.headers.get('Content-Length')
+                    if (length and not response.headers.get('Content-Encoding')
+                            and partial.stat().st_size != int(length)):
+                        raise requests.exceptions.ChunkedEncodingError('下载文件长度不完整')
+                if not partial.stat().st_size:
+                    raise requests.exceptions.ChunkedEncodingError('下载文件为空')
+                if self.verified_segment(job, tag, '下载后核验') != original:
+                    raise MultiPersonUnsupported('原生成回执与当前任务不一致，停止回填')
+                partial.replace(out)
+                break
+            except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError,
+                    requests.HTTPError, ReplicaError) as error:
+                if isinstance(error, ReplicaError) and not (error.retryable or error.code in
+                        {'rate_limited', 'temporarily_rejected'}):
+                    raise
+                if isinstance(error, requests.HTTPError) and (error.response is None or
+                        error.response.status_code not in {408, 429, 500, 502, 503, 504}):
+                    raise
+                if delay is None:
+                    raise RuntimeError('swap_download_exhausted') from error
+                note = '平台已生成，成品下载暂时中断，正在按本行原票据重试下载。'
+                print('下载重试', self.active_record or tag, job, ticket, attempt + 1, flush=True)
+                if self.active_record and not attempt:
+                    self.put(POOL, self.active_record, {'执行说明': note})
+                time.sleep(delay)
+            finally:
+                partial.unlink(missing_ok=True)
+        self.swap_audit.update(stage='成品拼接', tag=tag, filename=filename)
+        if post and cache.get('audio_job_input'):
+            with TemporaryDirectory(prefix=f'{tag}-audio-', dir=out.parent) as scratch:
+                mixed = self.restore_swap_music(out, story_end, cache['audio_job_input'], Path(scratch) / 'mixed.mp4')
+                extra = post(job, mixed, story_end, src_lang)
+        else:
+            extra = post(job, out, story_end, src_lang) if post else None
         if cache.get('last_tag') != tag or cache.get('last_ports') != ports_sig or cache.get('portrait_policy') != PORTRAIT_POLICY:
             cache['swaps'] = int(cache.get('swaps') or 0) + 1
         cache.update(last_tag=tag, last_ports=ports_sig, portrait_policy=PORTRAIT_POLICY)
         self.save_job(key, cache)
         return job, out, story_end, src_lang, extra
+
+    def restore_swap_music(self, story, story_end, binding, output):
+        try:
+            prepared = Path(binding['path']).resolve()
+            root = self.dir.resolve() / 'audio-cache' / binding['master_sha256']
+            if prepared.name != 'swap_input.mp4' or not prepared.is_relative_to(root):
+                raise ValueError('Audio evidence belongs to a different source')
+            manifest = verified_audio_cache(prepared.parent)
+            if (manifest['prepared_sha256'] != binding['sha256']
+                    or manifest['master_sha256'] != binding['master_sha256']
+                    or manifest['validation']['audio_preflight'] != 'dialogue_only'):
+                raise ValueError('Audio evidence does not match the original upload')
+            end = float(story_end)
+            checks = manifest['validation']
+            background = prepared.with_name('bgm.wav')
+            dialogue = None
+            if checks.get('background_dialogue_detected') is not False:
+                dialogue = prepared.with_name('vocals.wav')
+                if not matches_prepared_dialogue(story, dialogue, end):
+                    raise AudioReviewRequired(
+                        'bgm_dialogue_mismatch', '成片已生成，原背景轨仍有对白，且成片口播与上传口播不完全一致，需试听混音。',
+                        windows=checks.get('background_review_windows_seconds', ()))
+                background = prepared.with_name('original_audio.wav')
+            restored = restore_bgm(story, background, output, source_start=0, source_end=end,
+                                   rights_decision='verified_original_bgm', gain=1.0, dialogue_reference=dialogue)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as error:
+            if isinstance(error, AudioReviewRequired):
+                raise
+            raise AudioReviewRequired('bgm_restore_failed', '成片已生成，补回原配乐时未通过音轨或时间轴校验。') from error
+        self.swap_audit['bgm_restored'] = True
+        return restored
 
     def cta_for(self, lang):
         rows = self.api.request('GET', '/api/assembly-assets')
@@ -946,10 +1240,6 @@ class Runner:
             problems.append('替换语言必须选一个目标语言')
         if kind == '替换人物' and len(langs) > 1 and not all(langs):
             problems.append('目标语言有无法识别的选项')
-        if kind == '替换人物':
-            # 换人角色只是标签：参考图才是真正的主体，没填就用品名兜底
-            if not refs:
-                problems.append('替换人物必须上传人物参考图（几张由视频里的角色数决定）')
         if kind == '替换人物' and not self.dry and unresolved_row_receipts(self.dir, rid):
             raise MultiPersonUnsupported('上次换人或交付回执未知，请先核对原任务')
         if problems:
@@ -1005,7 +1295,10 @@ class Runner:
             plan['母版'] = '不适用（直接上传视频）'
         else:
             if not self.dry:
-                self.put(POOL, rid, {'复刻状态': '换Logo中'})
+                fields = {'复刻状态': '换Logo中'}
+                if text(f.get('执行说明')).startswith(('同源排队：', '等待空闲并行名额。')):
+                    fields['执行说明'] = '已领取，正在核对原视频母版。'
+                self.put(POOL, rid, fields)
             master = self.ensure_master(source_id)
             plan['母版'] = '复用' if master['reused'] else '新建'
         if self.dry:
@@ -1051,7 +1344,8 @@ class Runner:
                     raise SwapLanguageUnsupported('已有成品语言与当前目标语言不一致；换人需求仅支持原语言')
                 note = portrait_resize_note(f'复用本地已生成的成品（任务 {str(done.get("job_id"))[:8]}…）',
                                             done.get('portrait_resizes'))
-                self.deliver_swap(rid, files, [f'{name}_{f.stem.split("-")[-1]}.mp4' for f in files], note)
+                self.deliver_swap(rid, files, [f'{name}_{f.stem.split("-")[-1]}.mp4' for f in files],
+                                  note, saved_generation=done.get('generation'))
                 print('  reuse-local', name, '->', [f.name for f in files])
                 return
 
@@ -1077,8 +1371,17 @@ class Runner:
                     finals.append((code, out))
                 return finals, notes
 
-            swap_job, seg, story_end, job_src, built = self.swap(
-                master, tag, portraits, post=build, languages=langs, allow_unknown_gender=allow_unknown_gender)
+            try:
+                swap_job, seg, story_end, job_src, built = self.swap(
+                    master, tag, portraits, post=build, languages=langs,
+                    allow_unknown_gender=allow_unknown_gender, cast_row=row)
+            except CastInputNeeded as review:
+                self.put(POOL, rid, {'复刻状态': WAITING_FOR_CAST_INPUT, CAST_FIELD: review.listing,
+                                     '执行说明': f'{review}。请按「{CAST_FIELD}」的顺序上传参考图，核对后选择「继续执行」。'})
+                return
+            except CastAnalysisEmpty as review:
+                self.put(POOL, rid, {'复刻状态': '需人工处理', CAST_FIELD: None, '执行说明': str(review)})
+                return
             finals, notes = built
             self.save_result(tag, video_sha, ports_sha, swap_job, [out for _, out in finals])
             src_lang = src_lang or job_src
@@ -1086,6 +1389,8 @@ class Runner:
             finals, notes = built
             note = portrait_resize_note(f'换人任务 {swap_job[:8]}…（{role}）；' + '；'.join(notes),
                                         self.swap_audit.get('portrait_resizes'))
+            if self.swap_audit.get('bgm_restored'):
+                note += ' 已补回原视频剧情段配乐，保留成片对白和片尾音轨。'
             self.deliver_swap(rid, [out for _, out in finals], [f'{name}_{code}.mp4' for code, _ in finals], note)
             self.notify(f, f'【换人完成】{name}\n' + '；'.join(f'{c}.mp4' for c, _ in finals))
             print('  done', name, '->', [str(o) for _, o in finals])
@@ -1095,7 +1400,15 @@ class Runner:
         self.put(POOL, rid, {'复刻结果': self.attach(final, f'{name}.mp4'), '复刻状态': '已完成', '执行说明': note})
         print('  done', name, '->', final)
 
-    def deliver_swap(self, rid, files, names, note, *, existing=None):
+    def deliver_swap(self, rid, files, names, note, *, existing=None, saved_generation=None):
+        generation = dict(saved_generation or self.swap_audit)
+        if self.active_record and self.active_record != rid:
+            raise ClaimChanged('回填目标与领取记录不同，已停止写入')
+        if generation.get('queue_ticket'):
+            tag = generation.get('tag') or ''
+            if ((generation.get('record_id') and generation['record_id'] != rid)
+                    or (tag != rid[-8:] and not tag.startswith(rid[-8:] + '-'))):
+                raise MultiPersonUnsupported('已有成品与本行生成回执不匹配，请核对原任务')
         if len(existing or files) != len(names) or not names:
             raise ValueError('成品文件与附件名数量不一致')
         def current_record():
@@ -1140,6 +1453,13 @@ class Runner:
         fields = {'复刻结果': journal['attachments'], '复刻状态': '已完成', '执行说明': note}
         if self.expected_signature:
             current_record()
+        if self.swap_audit.get('filename'):
+            audit = self.swap_audit
+            ticket, filename, *_ = self.verified_segment(audit['job_id'], audit['tag'], '成品回填')
+            if (ticket, filename) != (generation['queue_ticket'], generation['filename']):
+                raise MultiPersonUnsupported('原生成回执与当前任务不一致，停止回填')
+        if generation.get('queue_ticket'):
+            journal['generation'] = {**generation, 'stage': '成品回填'}
         journal['phase'] = 'write_intent'; save_private(path, journal)
         try:
             self.put(POOL, rid, fields)
@@ -1171,13 +1491,21 @@ def execute_row(runner, row, plan=False):
     except Exception as error:
         import traceback
         validation = isinstance(error, (SwapLanguageUnsupported, MultiPersonUnsupported))
-        outcome, fields = pool_failure(error, validation=validation, rejected=isinstance(error, PlatformRejected))
+        if isinstance(error, AudioReviewRequired):
+            windows = '、'.join(f'{start:g}–{end:g} 秒' for start, end in error.windows)
+            note = f'成片音频复核暂停。{error}请沿原生成回执续做。' if error.code.startswith('bgm_') else f'上传前音频检查暂停。{error}'
+            if windows:
+                note += f'需核对 {windows}。'
+            outcome, fields = 'manual', {'复刻状态': '需人工处理', '执行说明': note}
+        else:
+            outcome, fields = pool_failure(error, validation=validation, rejected=isinstance(error, PlatformRejected))
         fields['执行说明'] = portrait_resize_note(fields['执行说明'], runner.swap_audit.get('portrait_resizes'))
         print('  ' + fields['复刻状态'], fields['执行说明'], flush=True)
         if not plan:
             save_private(runner.dir / 'errors' / (uuid.uuid4().hex + '.json'),
                          {'record_id': row['record_id'], 'at': time.time(), 'error': str(error),
-                          **runner.swap_audit, 'traceback': traceback.format_exc(), 'display': fields['执行说明']})
+                          'name': text(row['fields'].get('需求名称')), **runner.swap_audit,
+                          'traceback': traceback.format_exc(), 'display': fields['执行说明']})
             try:
                 runner.put(POOL, row['record_id'], fields)
             except ClaimReadFailed:
@@ -1266,6 +1594,23 @@ def source_audio_error(path):
     return ''
 
 
+def report_wait(reader, row, note):
+    rid = row['record_id']
+    fd = acquire(record_lock_path(reader.dir, rid))
+    if fd is None:
+        return
+    try:
+        current = reader.record(POOL, rid)
+        latest = {'record_id': rid, 'fields': current}
+        if (eligible(latest) and input_signature(latest) == input_signature(row)
+                and all(text(current.get(field)) == text(row['fields'].get(field))
+                        for field in ('复刻状态', '执行说明'))
+                and text(current.get('执行说明')) != note):
+            reader.put(POOL, rid, {'执行说明': note})
+    finally:
+        os.close(fd)
+
+
 def report_unowned(reader, row):
     rid = row['record_id']
     fd = acquire(record_lock_path(reader.dir, rid))
@@ -1351,7 +1696,8 @@ def run_watch(args):
                                   lambda row: prepare_pool_source(row, root, auth), launch,
                                   max_workers=args.max_workers,
                                   review_change=lambda row, claim: review_changed_claim(reader, row, claim),
-                                  report_unowned=lambda row: report_unowned(reader, row))
+                                  report_unowned=lambda row: report_unowned(reader, row),
+                                  report_wait=lambda row, note: report_wait(reader, row, note))
         import signal
         stopping = [False]
         def stop(*unused):
@@ -1517,7 +1863,7 @@ def main():
         status = text(f.get('复刻状态'))
         translation_path = runner.dir / 'translation-resume' / f'{row["record_id"]}.json'
         resume = text(f.get('需求类型')) == '替换语言' and status in {'翻译中', '拼接中'} and translation_path.is_file()
-        if status in {'已完成', '待补充信息', '需人工处理', '失败'} or (status in BUSY and not resume):
+        if status in {'已完成', '待补充信息', WAITING_FOR_CAST_INPUT, '需人工处理', '失败'} or (status in BUSY and not resume):
             continue
         print('领取', row['record_id'], text(f.get('需求名称')))
         runner.active_record = None

@@ -11,7 +11,8 @@ import uuid
 from ua_workflows.replica_studio_api import save_private
 
 BUSY = {'换人中', '翻译中', '拼接中', '换Logo中'}
-BLOCKED = BUSY | {'已完成', '待补充信息', '需人工处理', '失败'}
+WAITING_FOR_CAST_INPUT = '待用户输入'
+BLOCKED = BUSY | {'已完成', '待补充信息', WAITING_FOR_CAST_INPUT, '需人工处理', '失败'}
 
 
 def scalar(value):
@@ -86,7 +87,7 @@ def finished_phase(path):
 
 
 class PoolScheduler:
-    def __init__(self, root, scan, prepare, launch, *, max_workers=3, clock=time.time, preparers=None, review_change=None, report_unowned=None):
+    def __init__(self, root, scan, prepare, launch, *, max_workers=3, clock=time.time, preparers=None, review_change=None, report_unowned=None, report_wait=None):
         if not 1 <= max_workers <= 8:
             raise ValueError('parallel workers must be between 1 and 8')
         self.root = Path(root)
@@ -95,6 +96,7 @@ class PoolScheduler:
         self.scan, self.prepare, self.launch = scan, prepare, launch
         self.review_change = review_change
         self.report_unowned = report_unowned
+        self.report_wait = report_wait
         self.limit, self.clock = max_workers, clock
         self.jobs = {p.stem: json.loads(p.read_text()) for p in (self.folder / 'records').glob('*.json')}
         self.processes, self.preparing, self.ready = {}, {}, {}
@@ -126,10 +128,10 @@ class PoolScheduler:
                                 'retry_at': now + 60 if phase == 'connection_wait' else 0})
                 del self.processes[rid]
         rows = {row['record_id']: row for row in self.scan()}
-        active_groups = set()
+        active_groups = {}
         for rid, job in list(self.jobs.items()):
             if held(record_lock_path(self.root, rid)):
-                active_groups.add(job.get('video_key', 'unknown-' + rid))
+                active_groups[job.get('video_key', 'unknown-' + rid)] = rid
             elif job['phase'] in {'running', 'launch_intent'} and rid not in self.processes:
                 result = self.result_path(rid, job['run_id'])
                 self.save(rid, {**job, 'phase': finished_phase(result)})
@@ -206,11 +208,17 @@ class PoolScheduler:
                 if rid not in self.preparing and len(self.preparing) < 2:
                     self.preparing[rid] = (signature, self.preparers.submit(self.prepare, row))
                 continue
-            if len(active_groups) >= self.limit:
-                continue
             info = self.ready[rid][1]
             key = info['video_key']
-            if key in reserved and reserved[key] != rid:
+            owner = active_groups.get(key) or reserved.get(key)
+            if owner and owner != rid:
+                name = scalar(rows.get(owner, {}).get('fields', {}).get('需求名称')) or owner
+                reason = '等待该记录回填完成' if key in active_groups else '等待该记录恢复或完成原任务核对'
+                self.wait_note(row, f'同源排队：与「{name}」使用同一原视频，{reason}。')
+                continue
+            if len(active_groups) >= self.limit:
+                if scalar(row['fields'].get('执行说明')).startswith('同源排队：'):
+                    self.wait_note(row, '等待空闲并行名额。')
                 continue
             if recovery and job.get('video_key') != key:
                 self.save(rid, {**job, 'phase': 'settled', 'seen_blocked': False,
@@ -247,11 +255,11 @@ class PoolScheduler:
                 process = self.launch(row, admission, record_fd, group_fd)
                 self.processes[rid] = process
                 self.save(rid, {**admission, 'phase': 'running', 'pid': process.pid})
-                active_groups.add(key)
+                active_groups[key] = rid
                 del self.ready[rid]
             except Exception as error:
                 if rid in self.processes:
-                    active_groups.add(key)
+                    active_groups[key] = rid
                 self.save(rid, {**admission, 'phase': 'orphaned', 'retry_at': now + 30,
                                 'error': type(error).__name__})
             finally:
@@ -260,6 +268,13 @@ class PoolScheduler:
                      'active_groups': sorted(active_groups), 'preparing': list(self.preparing),
                      'reserved': reserved, 'ready': list(self.ready),
                      'processes': {rid: p.pid for rid, p in self.processes.items()}})
+
+    def wait_note(self, row, note):
+        if self.report_wait and eligible(row) and scalar(row['fields'].get('执行说明')) != note:
+            try:
+                self.report_wait(row, note)
+            except Exception as error:
+                print('排队说明暂未确认', row['record_id'], type(error).__name__, flush=True)
 
     def close(self):
         self.preparers.shutdown(wait=False, cancel_futures=True)

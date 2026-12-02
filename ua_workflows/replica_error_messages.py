@@ -87,7 +87,11 @@ def _explanation(error, *, stage=None, trusted=False, pool=False, validation=Fal
     has = lambda *parts: any(p in low for p in parts)
 
     # Unknown paid/write receipts take precedence over a speculative diagnosis.
-    if has('result_unknown', 'upload_unknown', 'logo_unknown', 'write_unknown',
+    if has('原生成回执与当前任务不一致'):
+        outcome, pool_stage = 'manual', 'swap'
+        cause = '平台当前任务或生成票据与本行原回执不一致'
+        action = '已停止处理，请核对本行原票据及平台任务'
+    elif has('result_unknown', 'upload_unknown', 'logo_unknown', 'write_unknown',
            'attachment_unknown', 'portrait_unknown', 'image_unknown', '回执未知',
            '回执待核对', '回执不匹配', '回执与当前任务不一致', '未知回执',
            'write could not be confirmed', 'write not confirmed', 'upload receipt unknown',
@@ -95,6 +99,14 @@ def _explanation(error, *, stage=None, trusted=False, pool=False, validation=Fal
         outcome, pool_stage = 'manual', 'processing'
         cause = '上次请求或写入是否成功尚未确认'
         action = '保留原任务和成品，仅核对原回执，请勿重复提交'
+    elif has('swap_download_exhausted'):
+        outcome, pool_stage = 'manual', 'download'
+        cause = '平台已生成，四次读取原成品均遇到网络或服务中断'
+        action = '连接恢复后选择「继续执行」，系统会核对原票据并取回成品'
+    elif has('生成完成时任务回执或角色图已变化', '历史片段缺少本行生成回执'):
+        outcome, pool_stage = 'manual', 'swap'
+        cause = '无法确认平台当前片段与本行生成票据、角色图一致'
+        action = '已停止回填，请核对原任务及本行生成回执'
     elif has('translation_cta_failed'):
         outcome, pool_stage = 'manual', 'download'
         cause = '翻译视频已生成并保存，未能下载拼接所需的片尾'
