@@ -11,6 +11,8 @@ import pytest
 from PIL import Image
 
 from scripts import replica_pool_run as pool
+from ua_workflows import replica_pool_selective as selective
+from ua_workflows.replica_pool_state import sha256_file
 
 
 def members(*genders):
@@ -32,6 +34,93 @@ def test_server_cast_order_does_not_shift_uploaded_images(runner):
     with patch.object(pool, 'detect_gender', side_effect=['female'] + ['male'] * 4):
         result = runner.map_portraits([cast[4], *cast[:4]], paths)
     assert result == dict(zip([f'C{i}' for i in range(1, 6)], paths))
+
+
+def test_selective_c3_generation_resumes_from_the_same_receipt(runner, tmp_path):
+    source = tmp_path / 'source.mp4'
+    source.write_bytes(b'source')
+    portrait = tmp_path / 'C3.png'
+    portrait.write_bytes(b'portrait')
+    output = tmp_path / 'ready.mp4'
+    output.write_bytes(b'result')
+    checkpoint = pool.Checkpoint(tmp_path / 'selected.json', 'offline')
+    upload_checkpoint = pool.Checkpoint(tmp_path / 'source.json', 'offline')
+    job = {'id': 'task', 'status': 'analysis_review', 'step_states': {'analysis': 'done'},
+           'cast_members': members('female', 'male', 'male'),
+           'segments': [{'index': 1, 'start_s': 0, 'end_s': 10, 'character_ids': ['C3']}]}
+    runner.api.job.return_value = job
+    def portrait_upload(api, job_id, path, ck, *, source_id, replace):
+        assert job_id == 'task' and source_id == 'C3' and path == portrait and replace
+        job['cast_members'][2]['portrait_file'] = 'characters/c3.png'
+        ck.put('portraits', 'task:C3', {'stage': 'portrait_uploaded', 'portrait_file': 'characters/c3.png',
+                                       'identity': {'sha256': sha256_file(path)}})
+    def submit(api, job_id, auth, ck, *, replace_source_ids):
+        assert replace_source_ids == ['C3']
+        receipt = {'id': 'task', 'queue_ticket': 'same-ticket'}
+        ck.put('video_swaps', 'task', {'stage': 'confirmed', 'receipt': receipt, 'replace_source_ids': ['C3'],
+                                      'keep_source_ids': ['C1', 'C2'], 'portraits': {'C3': 'characters/c3.png'}})
+        job.update(status='completed', queue_ticket='same-ticket')
+        job['segments'][0]['video_file'] = 'story.mp4'
+        return {'ok': True}
+    def selection(api, job_id, selected, ck):
+        assert selected == ['C3']
+        for role in job['cast_members']:
+            role['keep_original'] = role['source_id'] != 'C3'
+    arguments = dict(selected=['C3'], source=source, references=[portrait],
+                     prepare_audio=lambda source, digest: source,
+                     review=lambda job, roles, refs: {'C3': refs[0]},
+                     prepare_references=lambda job, mapping: mapping,
+                     deliver_media=Mock(return_value=(output, False)), check_claim=Mock(), languages=[])
+    with patch.object(selective, 'upload_many', return_value={'results': [{'ok': True, 'ids': ['task']}]}), \
+         patch.object(selective, 'select_swap_roles', side_effect=selection) as select, \
+         patch.object(selective, 'replace_portrait', side_effect=portrait_upload) as upload_ref, \
+         patch.object(selective, 'swap_video', side_effect=submit) as generate, \
+         patch.object(selective, 'download_segments', return_value=[output]):
+        first = selective.run_selective_swap(runner.api, runner.auth, checkpoint, upload_checkpoint, **arguments)
+        replay = selective.run_selective_swap(runner.api, runner.auth, checkpoint, upload_checkpoint, **arguments)
+        assert first == replay and replay['ticket'] == 'same-ticket'
+        select.assert_called_once()
+        upload_ref.assert_called_once()
+        generate.assert_called_once()
+        arguments['deliver_media'].assert_called_once()
+        job['segments'][0]['character_ids'] = ['C2', 'C3']
+        with pytest.raises(ValueError, match='生成回执'):
+            selective.run_selective_swap(runner.api, runner.auth, checkpoint, upload_checkpoint, **arguments)
+        generate.assert_called_once()
+
+
+def test_adopt_selective_completed_rejects_changed_source_ref_or_ticket(runner, tmp_path):
+    original = pool.Checkpoint(tmp_path / 'state.json', 'offline')
+    original.put('uploads', 'source', {'stage': 'uploaded', 'ids': ['task'], 'identity': {'sha256': 'source-sha'}})
+    original.put('portraits', 'task:C3', {'stage': 'portrait_uploaded', 'portrait_file': 'reference.png',
+                                         'identity': {'sha256': 'reference-sha'}})
+    original.put('video_swaps', 'task', {'stage': 'confirmed', 'receipt': {'id': 'task', 'queue_ticket': 'ticket'},
+                                        'replace_source_ids': ['C3'], 'keep_source_ids': ['C1', 'C2'],
+                                        'portraits': {'C3': 'reference.png'}})
+    segments = [{'index': 1, 'start_s': 0, 'end_s': 5, 'video_file': 'story.mp4'}]
+    job = {'id': 'task', 'status': 'completed', 'queue_ticket': 'ticket',
+           'cast_members': [{'source_id': 'C1', 'keep_original': True},
+                            {'source_id': 'C2', 'keep_original': True},
+                            {'source_id': 'C3', 'portrait_file': 'reference.png'}],
+           'segments': [{**segments[0], 'character_ids': ['C3']}]}
+    runner.api.job.return_value = job
+    final = tmp_path / 'delivered.mp4'
+    final.write_bytes(b'finished-video')
+    pool.save_private(tmp_path / 'delivered.json', {'job_id': 'task', 'path': str(final), 'ticket': 'ticket',
+                                                    'sha256': sha256_file(final), 'transport': 'workspace_http'})
+    pool.save_private(tmp_path / 'terminal.json', {'job_id': 'task', 'segments': segments,
+                                                  'ticket': 'ticket', 'selected': ['C3']})
+    def adopt(source='source-sha', reference='reference-sha'):
+        return selective.import_completed(tmp_path, runner.ck, runner.api, source, ['C3'], {'C3': reference})
+    assert adopt()['path'] == str(final)
+    with pytest.raises(ValueError, match='原视频'):
+        adopt(source='new-source')
+    with pytest.raises(ValueError, match='参考图'):
+        adopt(reference='new-reference')
+    job['queue_ticket'] = 'new-ticket'
+    with pytest.raises(ValueError, match='生成回执'):
+        adopt()
+    assert [call[0] for call in runner.api.method_calls] == ['job', 'job', 'job']
 
 
 def test_original_twenty_wrong_order_reports_first_and_fifth(runner):
@@ -179,6 +268,41 @@ def test_three_roles_pause_then_bind_reviewed_order_and_refresh_changed_analysis
     assert reanalyzed.value.listing == listing
 
 
+@pytest.mark.parametrize('translation_available', [True, False])
+def test_cast_text_localization_keeps_binding_and_reuses_the_published_list(runner, monkeypatch, translation_available):
+    monkeypatch.setenv('REPLICA_CAST_TEXT_ZH', '1')
+    cast = members('female', 'male', 'male')
+    state = {'cast_members': [cast[i] for i in (0, 2, 1)],
+             'analysis': {'gemini': {'on_screen_characters': [
+                 {'id': 'C2', 'appearance': 'White beard and red coat'},
+             ]}}}
+    localized = {
+        'C3': {'name': '男主', 'appearance': '深色卷发'},
+        'C1': {'name': '女主', 'appearance': '长卷棕发'},
+        'C2': {'name': '圣诞老人', 'appearance': '白胡须、红外套'},
+    }
+    service = Mock(return_value=localized, side_effect=None if translation_available else TimeoutError())
+    monkeypatch.setattr(pool, 'localize_cast_text', service)
+    row = {'record_id': 'rec-zh-cast', 'fields': {}}
+    with pytest.raises(pool.CastInputNeeded) as wait:
+        runner.reviewed_portraits(row, 'offline-job', state, [], approved=False)
+    listing = wait.value.listing
+    assert list(service.call_args.args[0]) == ['C1', 'C2', 'C3']
+    assert service.call_args.args[0]['C2']['appearance'] == 'White beard and red coat'
+    if translation_available:
+        assert listing.index('C1 女主（女）') < listing.index('C2 圣诞老人（男）') < listing.index('C3 男主（男）')
+        assert '白胡须、红外套' in listing
+    else:
+        assert listing.index('第 2 张') < listing.index('White beard and red coat') < listing.index('第 3 张')
+    row['fields'][pool.CAST_FIELD] = listing
+    portraits = [runner.dir / f'{i}.png' for i in (1, 2, 3)]
+    with patch.object(pool, 'detect_gender', side_effect=['female', 'male', 'male']):
+        assert runner.reviewed_portraits(row, 'offline-job', state, portraits, approved=True) == {
+            'C1': portraits[0], 'C2': portraits[1], 'C3': portraits[2],
+        }
+    assert service.call_count == 1
+
+
 def test_new_pool_waits_before_uploading_or_reuploading_a_terminal_source(runner):
     video, paths, _ = setup_swap(runner)
     state = runner.api.job.return_value
@@ -300,6 +424,16 @@ def test_explicit_redo_cannot_run_whole_pool():
             pool.main()
     assert error.value.code == 2
     feishu.assert_not_called()
+
+
+def test_complete_partial_swap_is_not_a_candidate_for_full_swap_reuse(runner):
+    fields = {'需求类型': '替换人物', '原视频': [{'name': 'video.mp4', 'size': 10}],
+              '人物参考图': [{'name': 'reference.png', 'size': 2}]}
+    partial = {'record_id': 'partial', 'fields': {
+        **fields, '复刻状态': '已完成', '复刻结果': [{'file_token': 'partial-file'}], '要替换的人物': ['C3'],
+    }}
+    runner.fe = Mock(return_value={'items': [partial]})
+    assert runner.duplicate(fields) is None
 
 
 def test_legacy_duplicate_cannot_bypass_validation(runner):

@@ -2,6 +2,7 @@
 from ua_workflows.social_chat_browser_daily import Feishu
 
 POOL = 'tblKXqqPOYqk3XPd'
+TEST_POOL = 'tblu5PVgCDkc4htE'
 # Keep canonical input keys stable for old scheduler signatures and local checkpoints.
 LANGUAGE_FIELDS = {
     'fldWvbQgNT': ('目标语言（单选）', 3),
@@ -12,7 +13,7 @@ LANGUAGE_FIELDS = {
 class PoolFeishu(Feishu):
     def call(self, method, route, **kwargs):
         table, marker, operation = route.partition('/records')
-        reads_pool = (marker and table.endswith('/tables/' + POOL) and
+        reads_pool = (marker and table.rsplit('/', 1)[-1] in {POOL, TEST_POOL} and
                       (method == 'GET' or (method == 'POST' and operation in ('/search', '/batch_get'))))
         if not reads_pool:
             return super().call(method, route, **kwargs)

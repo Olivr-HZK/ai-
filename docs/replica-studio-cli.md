@@ -202,7 +202,7 @@ Python入口位于`ua_workflows.replica_translation`。历史`translate_voice_ma
 
 ## 生成视频换人片段
 
-后端 OpenAPI 的 `generateVideos` 使用 `POST /api/jobs/{identifier}/actions/videos`，通过 `video_route=model_swap` 选择模型换人。v0.12.0 独立 CLI 把它暴露为付费的 `run ID videos`，设备令牌需有 `run` 权限，请求头为 `X-Replica-Confirm: paid`。 [v0.12.0 CLI 源码](https://github.com/yongchangwang-gt/replica-studio-cli/blob/v0.12.0/replica_cli.py)
+后端 OpenAPI 的 `generateVideos` 使用 `POST /api/jobs/{identifier}/actions/videos`，通过 `video_route=model_swap` 选择模型换人。v0.14.0 独立 CLI 把它暴露为付费的 `run ID videos`，设备令牌需有 `run` 权限，请求头为 `X-Replica-Confirm: paid`。[v0.14.0 CLI 源码](https://github.com/yongchangwang-gt/replica-studio-cli/blob/v0.14.0/replica_cli.py)
 
 ```sh
 ./scripts/replica-studio swap TASK_ID --check-only
@@ -210,7 +210,21 @@ Python入口位于`ua_workflows.replica_translation`。历史`translate_voice_ma
 ./scripts/replica-studio status TASK_ID --wait-for swap
 ```
 
-先在任务中完成分析、准备模型换人片段并为所有角色选好当前参考图。预检会拦截在途或异常任务和自定义视频提示词。任务有文字或口播替换规则时，分析必须对每条规则明确返回零命中，继承的规则还需与工作区当前配置一致。生成请求附带当前 `revision`，固定 `force_new=false` 和 `subtitle_erase=false`。这是模型生成的视频，背景、字幕和其他画面细节仍需验收。
+先在任务中完成分析、准备模型换人片段并为实际替换的角色选好当前参考图。预检会拦截在途或异常任务和自定义视频提示词。任务有文字或口播替换规则时，分析必须对每条规则明确返回零命中，继承的规则还需与工作区当前配置一致。生成请求附带当前 `revision`，默认 `force_new=false` 并固定 `subtitle_erase=false`。这是模型生成的视频，背景、字幕和其他画面细节仍需验收。
+
+对已保存逐角色保留设置的人物组，使用 `swap TASK_ID --check-only --expect-source-id C3` 核对实际替换角色。多选时重复传该参数。角色集合及片段绑定一致才可用相同参数提交。保留角色无需参考图。2026-12-03，已校验 v0.14.0 发布包和服务版本，Mini 的设备令牌调用工作台保存逐角色设置的接口仍返回 HTTP 403。需求池指定换人通过工作台会话实现，已验收测试表 136 同一行回填。
+
+指定换人可以使用与主表智能换 Logo 同类的专用工作台会话。先走 Guru SSO 登录。选人使用当前任务版本保存，逐项读回后再传参考图。生成发起前由 HTTP 桥再次核对指定角色和版本。已出片的人物组保持原生成归属。角色设置回执未知时，重跑同一条选人命令只查询原任务。
+
+2026-12-03 实站验收覆盖 136 隔离任务上传、选人、C3 参考图上传、一次生成和两个片段取回。两段只绑定 C3；抽帧中 C1 女主与 C2 圣诞老人保留原角色外观。模型重绘可能影响字幕及道具细节。
+
+```sh
+./scripts/replica-studio --auth-mode browser login
+./scripts/replica-studio --auth-mode browser select-roles TASK_ID --source-id C3
+./scripts/replica-studio --auth-mode browser portrait TASK_ID /absolute/c3.png --source-id C3
+./scripts/replica-studio --auth-mode browser swap TASK_ID --expect-source-id C3 --check-only
+./scripts/replica-studio --auth-mode browser swap TASK_ID --expect-source-id C3 --yes
+```
 
 提交前按账号和任务 ID 写入 `video_swaps` 断点。相同断点复用已确认回执，遇到超时或回执身份不符只查询原任务。队列回执只确认提交。状态查询在任务空闲且所有换人片段有文件时返回 `ready`，并列出各片段的 `video_file`。当前交付范围是片段生成与查询，整条广告拼接和文件下载可在工作台操作。
 

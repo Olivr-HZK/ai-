@@ -70,9 +70,20 @@ def validate_workflow_body(method, path, body):
                 or type(body['revision']) is not int or body['revision'] < 0):
             raise ReplicaError('unsupported_action', 'Recycle only the specified job with its current revision')
     if method == 'PUT':
-        if (not isinstance(body, dict) or set(body) != {'revision', 'video_route'} or
-                body['video_route'] != 'source_video' or type(body['revision']) is not int or body['revision'] < 0):
-            raise ReplicaError('unsupported_action', 'Only switching to source_video with the latest revision is allowed')
+        if not isinstance(body, dict) or type(body.get('revision')) is not int or body['revision'] < 0:
+            raise ReplicaError('unsupported_action', 'A current job revision is required')
+        if set(body) == {'revision', 'cast_members'}:
+            roles = body['cast_members']
+            if (not isinstance(roles, list) or not 2 <= len(roles) <= 10
+                    or any(not isinstance(role, dict) or set(role) != {'source_id', 'keep_original'}
+                           or not isinstance(role['source_id'], str)
+                           or not re.fullmatch(r'C(?:[1-9]|10)', role['source_id'])
+                           or type(role['keep_original']) is not bool for role in roles)
+                    or len({role['source_id'] for role in roles}) != len(roles)
+                    or {role['keep_original'] for role in roles} != {True, False}):
+                raise ReplicaError('unsupported_action', 'Only a complete partial-swap role selection is allowed')
+        elif set(body) != {'revision', 'video_route'} or body['video_route'] != 'source_video':
+            raise ReplicaError('unsupported_action', 'Only the source route or explicit keep-original flags can be changed')
     if method == 'POST' and path.endswith('/actions/translate'):
         if (not isinstance(body, dict) or set(body) - {'languages', 'parts', 'source_language', 'force_new', 'remember_parts', 'input', 'trim'} or
                 body.get('force_new', False) is not False or body.get('remember_parts') is not False):
@@ -297,8 +308,17 @@ class ReplicaAPI:
         if not allowed(method, path):
             raise ReplicaError('unsupported_endpoint', 'Endpoint outside analysis / smart-Logo / translation workflow')
         swap = method == 'POST' and path.endswith('/actions/videos')
-        if swap and (not self.device_auth or files is not None):
-            raise ReplicaError('unsupported_endpoint', 'Video swap requires device authorization and JSON')
+        if swap and files is not None:
+            raise ReplicaError('unsupported_endpoint', 'Video swap requires JSON')
+        browser_swap = swap and not self.device_auth
+        if browser_swap:
+            self.require_browser_role_selection()
+            if (not self.confirm_paid or (headers or {}).get('X-Replica-Confirm') != 'paid'
+                    or not (headers or {}).get('X-Replica-Expected-Roles')
+                    or not isinstance(body, dict) or body.get('force_new') is not False):
+                raise ReplicaError('confirmation_required', 'Browser selective swap requires explicit confirmation')
+        if method == 'PUT' and isinstance(body, dict) and 'cast_members' in body:
+            self.require_browser_role_selection()
         validate_workflow_body(method, path, body)
         if method == 'POST' and portrait_path(path):
             if not files or set(files) != {'file'} or body:
@@ -520,14 +540,27 @@ class ReplicaAPI:
             raise ReplicaError('result_unknown', 'Re-analysis receipt could not be confirmed')
         return {k: result[k] for k in ('id', 'status', 'revision', 'last_action', 'batch') if k in result}
 
-    def swap_video(self, job, *, force_new=False):
+    def swap_video(self, job, *, force_new=False, browser_roles=None):
         result = self.request('POST', '/api/jobs/' + identifier(job['id']) + '/actions/videos',
-                              body={**SWAP_OPTIONS, 'force_new': bool(force_new), 'revision': job['revision']})
+                              body={**SWAP_OPTIONS, 'force_new': bool(force_new), 'revision': job['revision']},
+                              **({'headers': {'X-Replica-Confirm': 'paid',
+                                              'X-Replica-Expected-Roles': ','.join(browser_roles)}}
+                                 if browser_roles else {}))
         if (result.get('id') != job['id'] or not isinstance(result.get('status'), str)
                 or type(result.get('revision')) is not int or result['revision'] < job['revision']):
             raise ReplicaError('result_unknown', 'Video swap receipt could not be confirmed')
         return {key: result[key] for key in
                 ('id', 'status', 'revision', 'last_action', 'queue_ticket', 'generation_skipped') if key in result}
+
+    def require_browser_role_selection(self):
+        if self.device_auth or 'selective_swap_v1' not in vars(self.session).get('replica_capabilities', ()):
+            raise ReplicaError('unsupported_endpoint', 'Selective role settings require the authorized workspace bridge')
+
+    def save_swap_roles(self, job, keep_by_id):
+        return self.request('PUT', '/api/jobs/' + identifier(job['id']),
+                            body={'revision': job['revision'],
+                                  'cast_members': [{'source_id': sid, 'keep_original': keep}
+                                                   for sid, keep in sorted(keep_by_id.items())]})
 
     def require_translation_transport(self):
         capabilities = vars(self.session).get('replica_capabilities')

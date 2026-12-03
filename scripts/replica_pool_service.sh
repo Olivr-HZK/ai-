@@ -4,6 +4,10 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 
 mkdir -p data/replica-pool-watch data/replica-pool-run
+SELECTIVE_ARGS=()
+if [[ "${REPLICA_POOL_SELECTIVE_SWAP:-0}" == 1 ]]; then
+  SELECTIVE_ARGS=(--selective-swap)
+fi
 
 # 只清理本池旧串行进程，不匹配翻译池；并行工作进程由领取锁防重。
 pkill -f "scripts/replica_pool_watch.py" 2>/dev/null
@@ -11,13 +15,13 @@ pkill -f "scripts/replica_pool_run.py --auth-mode device --run-dir data/replica-
 sleep 1
 
 ( while true; do
-    .venv/bin/python scripts/replica_pool_watch.py --run-dir data/replica-pool-watch --interval 60
+    .venv/bin/python scripts/replica_pool_watch.py --run-dir data/replica-pool-watch --interval 60 "${SELECTIVE_ARGS[@]}"
     sleep 10
   done ) &
 WATCH=$!
 
 ( while true; do
-    .venv/bin/python -u scripts/replica_pool_run.py --auth-mode device --run-dir data/replica-pool-run --watch --max-workers 3 --scan-interval 10
+    .venv/bin/python -u scripts/replica_pool_run.py --auth-mode device --run-dir data/replica-pool-run --watch --max-workers 3 --scan-interval 10 "${SELECTIVE_ARGS[@]}"
     sleep 120
   done ) &
 RUN=$!

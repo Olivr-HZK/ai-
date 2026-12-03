@@ -301,7 +301,8 @@ def matches_prepared_dialogue(segment, reference, duration):
     return voice_windows >= 2
 
 
-def assemble_delivery(story_segments, windows_ms, tail, output, *, tail_start_ms=0, tolerance=0.05):
+def assemble_delivery(story_segments, windows_ms, tail, output, *, tail_start_ms=0, tolerance=0.05,
+                      align_story_frames=False):
     """Join verified story windows to one explicit tail, keeping each input's own audio."""
     clips = [Path(part).resolve() for part in story_segments]
     if not clips or len(clips) != len(windows_ms):
@@ -320,32 +321,42 @@ def assemble_delivery(story_segments, windows_ms, tail, output, *, tail_start_ms
     streams = [_streams(clip) for clip in [*clips, tail]]
     videos = [_one(probe, 'video') for probe in streams]
     tail_duration = _timing(videos[-1])[0] - tail_start_ms / 1000
-    if tail_duration <= 0:
+    omit_tail = align_story_frames and tail_start_ms and abs(tail_duration) < 0.001
+    if tail_duration <= 0 and not omit_tail:
         raise ValueError('The selected tail has no remaining picture')
-    lengths = [*expected_durations, tail_duration]
-    for probe, video, expected in zip(streams, videos, [*expected_durations, _timing(videos[-1])[0]]):
-        duration, start = _timing(video)
-        audio_duration, audio_start = _timing(_one(probe, 'audio'))
-        _aligned(duration, expected, tolerance)
-        _aligned(start, 0, tolerance)
-        _aligned(audio_duration, duration, tolerance)
-        _aligned(audio_start, start, tolerance)
-
+    lengths = expected_durations if omit_tail else [*expected_durations, tail_duration]
     first = videos[0]
     width, height, rate = first['width'], first['height'], Fraction(first['avg_frame_rate'])
     if min(width, height) < 2 or width % 2 or height % 2 or not 0 < rate <= 240:
         raise ValueError('Unsupported story picture dimensions or frame rate')
+    for probe, video, expected in zip(streams, videos, [*expected_durations, _timing(videos[-1])[0]]):
+        duration, start = _timing(video)
+        audio_duration, audio_start = _timing(_one(probe, 'audio'))
+        _aligned(duration, expected, max(tolerance, 4 / float(rate)) if align_story_frames else tolerance)
+        _aligned(start, 0, tolerance)
+        _aligned(audio_duration, expected if align_story_frames else duration, tolerance)
+        _aligned(audio_start, start, tolerance)
+
     inputs = ['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-y']
     graph = []
-    for i, clip in enumerate([*clips, tail]):
+    elapsed = 0
+    for i, clip in enumerate(clips if omit_tail else [*clips, tail]):
         inputs.extend(['-i', str(clip)])
         start = tail_start_ms / 1000 if i == len(clips) else 0
+        picture_fix = sound_fix = ''
+        if align_story_frames:
+            end = elapsed + lengths[i]
+            frames = round(end * rate) - round(elapsed * rate)
+            samples = round(end * 48000) - round(elapsed * 48000)
+            picture_fix = f',tpad=stop=4:stop_mode=clone,trim=end_frame={frames}'
+            sound_fix = f',apad=whole_len={samples},atrim=end_sample={samples},asetpts=N/SR/TB'
+            elapsed = end
         graph.extend([
             f'[{i}:v]trim=start={start:.6f},setpts=PTS-STARTPTS,'
             f'scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,'
-            f'pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={rate},format=yuv420p[v{i}]',
+            f'pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={rate}{picture_fix},format=yuv420p[v{i}]',
             f'[{i}:a]atrim=start={start:.6f},asetpts=PTS-STARTPTS,'
-            f'aresample=48000,aformat=channel_layouts=stereo[a{i}]',
+            f'aresample=48000,aformat=channel_layouts=stereo{sound_fix}[a{i}]',
         ])
     joined = ''.join(f'[v{i}][a{i}]' for i in range(len(lengths)))
     graph.append(f'{joined}concat=n={len(lengths)}:v=1:a=1[v][a]')
@@ -355,8 +366,9 @@ def assemble_delivery(story_segments, windows_ms, tail, output, *, tail_start_ms
               '-movflags', '+faststart', str(target)])
         actual_duration, actual_start = _timing(_one(_streams(target), 'video'))
         sound = inspect_audio(target)
-        _aligned(actual_duration, sum(lengths), tolerance)
-        _aligned(sound.duration, actual_duration, tolerance)
+        media_tolerance = max(tolerance, 1 / float(rate)) if align_story_frames else tolerance
+        _aligned(actual_duration, sum(lengths), media_tolerance)
+        _aligned(sound.duration, actual_duration, media_tolerance)
         _aligned(sound.start, actual_start, tolerance)
         _run(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-i', str(target), '-f', 'null', '-'])
     return Path(output)

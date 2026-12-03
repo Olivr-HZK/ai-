@@ -89,6 +89,19 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('csrf', audit)
         self.assertNotIn('private-cookie', audit)
 
+    async def test_portrait_upload_without_text_fields_reaches_workspace(self):
+        path = '/api/jobs/job-a/portrait/C3'
+        with patch('ua_workflows.replica_auth_bridge.rpc', return_value={'status': 200, 'body': 'e30='}) as rpc:
+            BridgeSession().request('POST', 'https://replica-studio.upupup.today' + path,
+                                    data=None, files={'file': ('portrait.png', io.BytesIO(b'png'), 'image/png')})
+        payload = rpc.call_args.args[0]
+        self.assertEqual(payload['form'], {})
+        await self.broker.dispatch(payload)
+        self.context.request.fetch.assert_awaited_once()
+        self.assertEqual(self.context.request.fetch.call_args.kwargs['multipart'], {
+            'file': {'name': 'portrait.png', 'mimeType': 'image/png', 'buffer': b'png'},
+        })
+
     async def test_task_listing_is_an_allowed_read_only_request(self):
         self.response.body = AsyncMock(return_value=b'[{"id":"job-a"}]')
         result = await self.broker.dispatch({'action': 'request', 'method': 'GET', 'path': '/api/jobs', 'headers': {}})
@@ -120,6 +133,26 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.broker.dispatch({'action': 'request', 'method': 'GET', 'path': '/api/auth/session', 'headers': {'Cookie': 'injected'}})
         self.context.request.fetch.assert_not_called()
+
+    async def test_selective_video_rechecks_roles_and_revision_without_forwarding_local_confirmation(self):
+        job = {'id': 'job-a', 'revision': 8, 'source_kind': 'video', 'video_route': 'model_swap',
+               'status': 'analysis_review', 'cast_members': [{'source_id': 'C1', 'keep_original': True},
+                                                            {'source_id': 'C2', 'keep_original': False}],
+               'segments': [{'index': 1, 'video_file': None}]}
+        self.response.json = AsyncMock(return_value=job)
+        self.context.request.get = AsyncMock(return_value=self.response)
+        payload = {'action': 'request', 'method': 'POST', 'path': '/api/jobs/job-a/actions/videos',
+                   'headers': {'X-Replica-Confirm': 'paid', 'X-Replica-Expected-Roles': 'C2'},
+                   'json': {'video_route': 'model_swap', 'force_new': False,
+                            'subtitle_erase': False, 'revision': 8}}
+        await self.broker.dispatch(payload)
+        forwarded = self.context.request.fetch.call_args.kwargs['headers']
+        self.assertNotIn('X-Replica-Confirm', forwarded)
+        self.assertNotIn('X-Replica-Expected-Roles', forwarded)
+        job['revision'] = 9
+        with self.assertRaisesRegex(ValueError, 'saved task'):
+            await self.broker.dispatch(payload)
+        self.context.request.fetch.assert_awaited_once()
 
     async def test_status_only_exposes_authenticated_account_not_csrf_or_cookie(self):
         self.response.json = AsyncMock(return_value={'user': {'id': 'account-a', 'enabled': True}, 'auth_mode': 'oidc', 'csrf_token': 'private-csrf'})

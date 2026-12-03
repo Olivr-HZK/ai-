@@ -30,7 +30,8 @@ from ua_workflows.replica_studio_api import BASE_URL, allowed, media_url, valida
 RUNTIME = DATA_DIR / 'replica-cli'
 CHUNK_SIZE = 8 * 1024 * 1024
 SOCKET = Path('/tmp') / f'replica-cli-{os.getuid()}-{hashlib.sha256(str(PROJECT_ROOT).encode()).hexdigest()[:10]}.sock'
-SAFE_HEADERS = {'accept', 'content-type', 'origin', 'range', 'x-replica-csrf', 'x-replica-account', 'x-replica-upload-id'}
+SAFE_HEADERS = {'accept', 'content-type', 'origin', 'range', 'x-replica-csrf', 'x-replica-account',
+                'x-replica-upload-id'}
 
 
 def rpc(value, timeout=200):
@@ -134,7 +135,7 @@ class BridgeSession:
         if 'json' in kwargs:
             payload['json'] = kwargs['json']
         if 'files' in kwargs:
-            payload['form'] = kwargs.get('data', {})
+            payload['form'] = kwargs.get('data') or {}
             payload['files'] = {}
             for field, (name, stream, mime) in kwargs['files'].items():
                 data = stream.read(100 * 1024 * 1024 + 1) if hasattr(stream, 'read') else stream
@@ -197,7 +198,7 @@ class Broker:
                 user = auth.get('user') or {}
                 return {'authenticated': bool(user.get('id') and user.get('enabled') and auth.get('csrf_token')),
                         'account_id': user.get('id'), 'auth_mode': auth.get('auth_mode'), 'transport': 'cli_owned_http_context',
-                        'capabilities': ['translation_v1', 'translation_original_v1', 'portrait_upload_v1']}
+                        'capabilities': ['translation_v1', 'translation_original_v1', 'portrait_upload_v1', 'selective_swap_v1']}
             finally:
                 await response.dispose()
         if value.get('action') != 'request':
@@ -205,18 +206,43 @@ class Broker:
         method, path = value.get('method'), value.get('path', '')
         parsed = urlsplit(path)
         media = re.fullmatch(r'/api/jobs/([A-Za-z0-9_-]{1,64})/files/.+', parsed.path)
-        if (parsed.scheme or parsed.netloc or (method == 'POST' and parsed.path.endswith('/actions/videos'))
-                or not (allowed(method, parsed.path) or (method == 'GET' and media))):
+        if parsed.scheme or parsed.netloc or not (allowed(method, parsed.path) or (method == 'GET' and media)):
             raise ValueError('Unsupported API operation')
+        headers = dict(value.get('headers') or {})
+        video = method == 'POST' and parsed.path.endswith('/actions/videos')
+        if video:
+            if (headers.get('X-Replica-Confirm') != 'paid' or value.get('files')
+                    or not isinstance(value.get('json'), dict) or value['json'].get('force_new') is not False):
+                raise ValueError('Unconfirmed selective video generation')
+            headers.pop('X-Replica-Confirm')
+            expected = headers.pop('X-Replica-Expected-Roles', '').split(',')
+            if not all(re.fullmatch(r'C(?:[1-9]|10)', sid) for sid in expected) or len(set(expected)) != len(expected):
+                raise ValueError('Invalid selective generation roles')
         if media:
             media_url(BASE_URL + path, media[1])
         validate_workflow_body(method, parsed.path, value.get('json'))
         portrait = bool(portrait_path(parsed.path))
         if portrait and (not value.get('files') or value.get('form') or 'json' in value):
             raise ValueError('Portrait replacement requires one multipart image without extra fields')
-        headers = value.get('headers') or {}
         if any(key.lower() not in SAFE_HEADERS for key in headers):
             raise ValueError('Unsupported request header')
+        if video:
+            observed = await self.context.request.get(BASE_URL + parsed.path.removesuffix('/actions/videos'),
+                                                      timeout=10000, max_redirects=0, max_retries=0)
+            try:
+                if observed.status != 200:
+                    raise ValueError('Could not verify the current workspace task')
+                job = await observed.json()
+            finally:
+                await observed.dispose()
+            from ua_workflows.replica_swap import keep_role_flags, swap_status
+            flags = keep_role_flags(job.get('cast_members') or [])
+            stage, segments = swap_status(job)
+            if (job.get('id') != parsed.path.split('/')[3] or job.get('revision') != value['json']['revision']
+                    or sorted(sid for sid, keep in flags.items() if not keep) != sorted(expected)
+                    or not any(flags.values()) or stage != 'waiting' or not segments
+                    or any(segment.get('video_file') for segment in segments)):
+                raise ValueError('Selective generation settings do not match the saved task')
         headers['Origin'] = BASE_URL
         kwargs = {'method': method, 'headers': headers, 'timeout': 180000, 'max_redirects': 0,
                   'max_retries': 0, 'fail_on_status_code': False}

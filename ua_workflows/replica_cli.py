@@ -417,6 +417,11 @@ def parser():
     mode.add_argument('--check-only', action='store_true', help='只读检查人物图、片段和替换规则')
     mode.add_argument('--yes', action='store_true', help='确认提交付费视频换人')
     swap.add_argument('--force-new', action='store_true', help='重新生成该片段（替换当前视频，旧的保留在历史）')
+    swap.add_argument('--expect-source-id', action='append', help='核对该人物组已保存的替换编号，可重复指定')
+    select = sub.add_parser('select-roles', help='用已登录工作台保存指定换人的角色选择')
+    select.add_argument('id')
+    select.add_argument('--source-id', action='append', required=True, help='要换的角色编号，可重复指定')
+    select.add_argument('--check-only', action='store_true', help='核对角色并显示当前保存状态')
     translate = sub.add_parser('translate', help='翻译当前视频的画面文字和口播')
     translate.add_argument('ids', nargs='+')
     translate.add_argument('--languages', nargs='+', required=True)
@@ -506,7 +511,11 @@ def execute(args, factory=None):
         return assemble_one(api, args.id, None, args.languages, check_only=True)
     if args.command == 'swap' and args.check_only:
         from ua_workflows.replica_swap import swap_video
-        return swap_video(api, args.id, auth, check_only=True, force_new=args.force_new)
+        return swap_video(api, args.id, auth, check_only=True, force_new=args.force_new,
+                          replace_source_ids=args.expect_source_id)
+    if args.command == 'select-roles' and args.check_only:
+        from ua_workflows.replica_swap import select_swap_roles
+        return select_swap_roles(api, args.id, args.source_id, check_only=True)
     if args.command == 'status':
         if args.timeout <= 0 or args.interval <= 0:
             raise ReplicaError('invalid_input', 'Timeout and polling interval must be positive')
@@ -575,7 +584,11 @@ def execute(args, factory=None):
                 time.sleep(min(args.interval, max(0, args.timeout - (time.monotonic() - started))))
         if args.command == 'swap':
             from ua_workflows.replica_swap import swap_video
-            return swap_video(api, args.id, auth, checkpoint, force_new=args.force_new)
+            return swap_video(api, args.id, auth, checkpoint, force_new=args.force_new,
+                              replace_source_ids=args.expect_source_id)
+        if args.command == 'select-roles':
+            from ua_workflows.replica_swap import select_swap_roles
+            return select_swap_roles(api, args.id, args.source_id, checkpoint)
         if args.command == 'translate':
             from ua_workflows.replica_translation import translate_many
             if args.source_video and args.translation_input != 'original':

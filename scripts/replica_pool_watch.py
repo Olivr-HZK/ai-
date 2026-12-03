@@ -15,6 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ua_workflows.replica_pool_languages import POOL, PoolFeishu as Feishu, target_languages  # noqa: E402
+from ua_workflows.replica_pool_scheduler import has_role_selection  # noqa: E402
 
 APP = 'Adz4bj9ECaCCJrsgkj7coheYn3c'
 MAIN = 'tblwhAqPfQoBXK3Q'
@@ -63,6 +64,7 @@ def main():
     parser.add_argument('--run-dir', default='data/replica-pool-watch')
     parser.add_argument('--once', action='store_true')
     parser.add_argument('--interval', type=float, default=15.0)
+    parser.add_argument('--selective-swap', action='store_true', help='按已启用指定换人的执行监听展示判断')
     args = parser.parse_args()
 
     run_dir = Path(args.run_dir)
@@ -149,6 +151,12 @@ def main():
                 progress = text(f.get('复刻状态')) or text(f.get('执行进度'))
                 if progress == '已完成':
                     note = '跳过：已完成'
+                elif status == ACCEPTED and has_role_selection(row):
+                    if args.selective_swap:
+                        steps = ['指定换人 ' + text(f.get('要替换的人物'))]
+                        note = '核对本行选角、参考图和已有成品'
+                    else:
+                        note = '停：此监听未启用指定换人'
                 elif direct:
                     steps = ['原视频（直接上传）']
                     if kind == '替换人物':

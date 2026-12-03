@@ -9,6 +9,8 @@ import time
 import uuid
 
 from ua_workflows.replica_studio_api import save_private
+from ua_workflows.replica_pool_state import v2_source_reserved
+from ua_workflows.replica_role_selection import ROLE_SELECTION_FIELD
 
 BUSY = {'换人中', '翻译中', '拼接中', '换Logo中'}
 WAITING_FOR_CAST_INPUT = '待用户输入'
@@ -21,9 +23,24 @@ def scalar(value):
     return value or ''
 
 
-def eligible(row):
+def has_role_selection(row):
+    fields = row['fields']
+    return scalar(fields.get('需求类型')) == '替换人物' and bool(fields.get(ROLE_SELECTION_FIELD))
+
+
+def uses_v2(row):
+    fields = row['fields']
+    return (has_role_selection(row) or scalar(fields.get('换人模式')) == '指定角色'
+            or bool(scalar(fields.get('分析版本'))))
+
+
+def supported_row(row, selective=False):
+    return not uses_v2(row) or (selective and has_role_selection(row))
+
+
+def eligible(row, selective=False):
     f = row['fields']
-    return (scalar(f.get('需求类型')) == '替换人物'
+    return (supported_row(row, selective) and scalar(f.get('需求类型')) == '替换人物'
             and scalar(f.get('需求状态')) == '已验收'
             and scalar(f.get('复刻状态')) not in BLOCKED)
 
@@ -31,17 +48,23 @@ def eligible(row):
 def input_signature(row):
     f = row['fields']
     values = {k: f.get(k) for k in ('需求类型', '关联原素材', '目标语言', '目标语言（单选）', '换人角色')}
+    if has_role_selection(row):
+        selected = f[ROLE_SELECTION_FIELD]
+        values[ROLE_SELECTION_FIELD] = (sorted(selected) if isinstance(selected, list)
+                                        and all(isinstance(sid, str) for sid in selected) else selected)
     for key in ('原视频', '人物参考图'):
         values[key] = [{k: a.get(k) for k in ('file_token', 'name', 'size')}
                        for a in f.get(key) or []]
     return hashlib.sha256(json.dumps(values, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def claimed_row(row, signature, portraits):
+def claimed_row(row, signature, portraits, selective=False):
     """Keep live approval/status, but bind the claim to its original reference files."""
-    if not row or input_signature(row) == signature:
+    if not row or not supported_row(row, selective):
+        return None
+    if input_signature(row) == signature:
         return row
-    if portraits is None:
+    if portraits is None or has_role_selection(row):
         return None
     frozen = {**row, 'fields': {**row['fields'], '人物参考图': portraits}}
     return frozen if input_signature(frozen) == signature else None
@@ -87,7 +110,7 @@ def finished_phase(path):
 
 
 class PoolScheduler:
-    def __init__(self, root, scan, prepare, launch, *, max_workers=3, clock=time.time, preparers=None, review_change=None, report_unowned=None, report_wait=None):
+    def __init__(self, root, scan, prepare, launch, *, max_workers=3, clock=time.time, preparers=None, review_change=None, report_unowned=None, report_wait=None, selective=False):
         if not 1 <= max_workers <= 8:
             raise ValueError('parallel workers must be between 1 and 8')
         self.root = Path(root)
@@ -98,6 +121,7 @@ class PoolScheduler:
         self.report_unowned = report_unowned
         self.report_wait = report_wait
         self.limit, self.clock = max_workers, clock
+        self.selective = selective
         self.jobs = {p.stem: json.loads(p.read_text()) for p in (self.folder / 'records').glob('*.json')}
         self.processes, self.preparing, self.ready = {}, {}, {}
         self.preparers = preparers or ThreadPoolExecutor(max_workers=2, thread_name_prefix='pool-source')
@@ -136,7 +160,7 @@ class PoolScheduler:
                 result = self.result_path(rid, job['run_id'])
                 self.save(rid, {**job, 'phase': finished_phase(result)})
             row = rows.get(rid)
-            if row and not eligible(row) and scalar(row['fields'].get('复刻状态')) not in BUSY:
+            if row and supported_row(row, self.selective) and not eligible(row, self.selective) and scalar(row['fields'].get('复刻状态')) not in BUSY:
                 phase = self.jobs[rid]['phase']
                 terminal = scalar(row['fields'].get('复刻状态')) in {'已完成', '失败'}
                 unresolved = phase in {'orphaned', 'quarantined'} and not terminal
@@ -160,6 +184,9 @@ class PoolScheduler:
 
         ordered_rows = sorted(rows.items(), key=lambda item: item[0] not in reserved.values())
         for rid, row in ordered_rows:
+            if not supported_row(row, self.selective):
+                self.ready.pop(rid, None)
+                continue
             job = self.jobs.get(rid, {})
             if held(record_lock_path(self.root, rid)):
                 continue
@@ -171,17 +198,18 @@ class PoolScheduler:
                 self.report_unowned(row)
                 continue
             pending = job.get('phase') in {'orphaned', 'superseded', 'connection_wait', 'quarantined'}
+            ready_to_run = eligible(row, self.selective)
             new_selection = status == '继续执行' and (job.get('seen_blocked')
                             or job.get('status_at_claim') != '继续执行' or job.get('phase') == 'superseded')
             if pending and not new_selection:
-                original = claimed_row(row, job.get('signature'), job.get('portraits'))
+                original = claimed_row(row, job.get('signature'), job.get('portraits'), self.selective)
                 if original is not None:
                     row = original
             signature = input_signature(row)
             recovery = (job.get('phase') in {'orphaned', 'quarantined'} and job.get('signature') == signature)
-            allowed = eligible(row) or (recovery and job.get('phase') == 'orphaned' and scalar(row['fields'].get('复刻状态')) in BUSY
+            allowed = ready_to_run or (recovery and job.get('phase') == 'orphaned' and scalar(row['fields'].get('复刻状态')) in BUSY
                                         and scalar(row['fields'].get('需求状态')) == '已验收')
-            continuing = eligible(row) and scalar(row['fields'].get('复刻状态')) == '继续执行'
+            continuing = ready_to_run and scalar(row['fields'].get('复刻状态')) == '继续执行'
             newer = row.get('last_modified_time', 0) > job.get('table_modified', 0)
             acknowledged = job.get('seen_blocked') or newer
             if job.get('phase') == 'quarantined':
@@ -189,11 +217,11 @@ class PoolScheduler:
             accepted = (scalar(row['fields'].get('需求状态')) == '已验收'
                         and scalar(row['fields'].get('需求类型')) == '替换人物')
             changed = (accepted and job.get('phase') in {'superseded', 'orphaned', 'quarantined', 'connection_wait'}
-                       and job.get('signature') != signature and (status in BUSY or eligible(row)))
+                       and job.get('signature') != signature and (status in BUSY or ready_to_run))
             if changed:
                 allowed = self.review_change is not None and (continuing or job.get('portraits') is not None)
             elif job.get('phase') in {'superseded', 'connection_wait'}:
-                allowed = eligible(row) or (accepted and status in BUSY)
+                allowed = ready_to_run or (accepted and status in BUSY)
                 recovery = allowed and (job.get('phase') == 'superseded' or job.get('recover', False))
             if not allowed:
                 continue
@@ -242,15 +270,17 @@ class PoolScheduler:
                 os.close(record_fd)
                 continue
             run_id = uuid.uuid4().hex
-            admission = {'record_id': rid, 'signature': signature, 'video_key': key,
-                         'source_path': info.get('source_path'), 'phase': 'launch_intent',
-                         'portraits': [a.copy() for a in row['fields'].get('人物参考图') or []],
-                         'status_at_claim': status,
-                         'recover': recovery, 'refresh': changed or (job.get('phase') == 'connection_wait' and status in BUSY), 'table_modified': row.get('last_modified_time', 0),
-                         'run_id': run_id, 'started_at': now,
-                         'result_path': str(self.result_path(rid, run_id))}
-            self.save(rid, admission)
             try:
+                if v2_source_reserved(self.root, key):
+                    continue
+                admission = {'record_id': rid, 'signature': signature, 'video_key': key,
+                             'source_path': info.get('source_path'), 'phase': 'launch_intent',
+                             'portraits': [a.copy() for a in row['fields'].get('人物参考图') or []],
+                             'status_at_claim': status,
+                             'recover': recovery, 'refresh': changed or (job.get('phase') == 'connection_wait' and status in BUSY), 'table_modified': row.get('last_modified_time', 0),
+                             'run_id': run_id, 'started_at': now,
+                             'result_path': str(self.result_path(rid, run_id))}
+                self.save(rid, admission)
                 # Child inherits BOTH locks. Parent death cannot release its claims.
                 process = self.launch(row, admission, record_fd, group_fd)
                 self.processes[rid] = process
@@ -258,6 +288,8 @@ class PoolScheduler:
                 active_groups[key] = rid
                 del self.ready[rid]
             except Exception as error:
+                if rid not in self.jobs or self.jobs[rid].get('run_id') != run_id:
+                    raise
                 if rid in self.processes:
                     active_groups[key] = rid
                 self.save(rid, {**admission, 'phase': 'orphaned', 'retry_at': now + 30,
@@ -267,10 +299,14 @@ class PoolScheduler:
         save_private(self.folder / 'status.json', {'at': now, 'max_workers': self.limit,
                      'active_groups': sorted(active_groups), 'preparing': list(self.preparing),
                      'reserved': reserved, 'ready': list(self.ready),
+                     'waiting_for_selective_swap': [
+                         rid for rid, row in rows.items() if has_role_selection(row) and not supported_row(row, self.selective)
+                         and scalar(row['fields'].get('需求状态')) == '已验收'
+                         and scalar(row['fields'].get('复刻状态')) not in {'已完成', '失败'}],
                      'processes': {rid: p.pid for rid, p in self.processes.items()}})
 
     def wait_note(self, row, note):
-        if self.report_wait and eligible(row) and scalar(row['fields'].get('执行说明')) != note:
+        if self.report_wait and eligible(row, self.selective) and scalar(row['fields'].get('执行说明')) != note:
             try:
                 self.report_wait(row, note)
             except Exception as error:

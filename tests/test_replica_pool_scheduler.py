@@ -10,8 +10,10 @@ from unittest.mock import Mock, patch
 import pytest
 
 from ua_workflows.replica_pool_scheduler import (
-    PoolScheduler, acquire, eligible, group_lock_path, held, input_signature, record_lock_path,
+    PoolScheduler, acquire, claimed_row, eligible, group_lock_path, held, input_signature, record_lock_path,
 )
+from ua_workflows.replica_pool_state import source_reservation_path
+from ua_workflows.replica_studio_api import save_private
 from scripts import replica_pool_run as pool
 
 
@@ -71,6 +73,20 @@ def tick(scheduler, count=3):
     for _ in range(count): scheduler.tick()
 
 
+def test_v2_reservation_survives_worker_exit_and_blocks_only_the_same_source(setup):
+    scheduler, _, launched, *_ = setup
+    same_source, other_source = 'a' * 64, 'b' * 64
+    scheduler.prepare = lambda record: {'video_key': other_source if record['record_id'] == 'b' else same_source}
+    reservation = source_reservation_path(scheduler.root, same_source)
+    save_private(reservation, {'record_id': 'v2-row', 'stage': 'generation'})
+    tick(scheduler)
+    assert [record['record_id'] for record, _ in launched] == ['b']
+    assert not held(group_lock_path(scheduler.root, same_source))
+    reservation.unlink()
+    tick(scheduler)
+    assert [record['record_id'] for record, _ in launched] == ['b', 'a1']
+
+
 def test_different_sources_run_together_while_same_source_waits(setup):
     scheduler, rows, launched, *_ = setup
     tick(scheduler)
@@ -115,6 +131,28 @@ def test_cast_input_wait_releases_source_and_later_claims_current_attachments(se
     assert launched[3][0]['record_id'] == 'a1'
     assert launched[3][1].admission['portraits'] == first['人物参考图']
     assert not launched[3][1].admission['recover']
+
+
+def test_waiting_for_selective_swap_does_not_claim_or_serialize_another_demand(setup):
+    scheduler, rows, launched, *_ = setup
+    rows[0]['fields']['要替换的人物'] = ['C2']
+    rows[0]['fields']['复刻状态'] = '继续执行'
+    rows[1]['fields']['要替换的人物'] = []
+    tick(scheduler)
+    assert [record['record_id'] for record, _ in launched] == ['a2', 'b']
+    status = json.loads((scheduler.folder / 'status.json').read_text())
+    assert status['waiting_for_selective_swap'] == ['a1']
+    assert 'a1' not in scheduler.jobs
+
+
+def test_selection_added_after_preparation_is_held_before_launch(setup):
+    scheduler, rows, launched, *_ = setup
+    scheduler.tick()
+    assert 'a1' in scheduler.preparing
+    rows[0]['fields']['要替换的人物'] = ['C2']
+    tick(scheduler)
+    assert [record['record_id'] for record, _ in launched] == ['a2', 'b']
+    assert 'a1' not in scheduler.ready and 'a1' not in scheduler.jobs
 
 
 def test_active_scan_accepts_new_video_without_waiting_for_running_video(setup):
@@ -254,13 +292,42 @@ def test_controller_lock_prevents_duplicate_scanning_or_account_access(tmp_path)
 
 
 def test_pool_search_paginates_and_rejects_repeated_cursors():
-    reader = Mock()
+    reader = Mock(test_record=None, pool_table=pool.POOL)
     reader.fe.side_effect = [{'items': [row('a')], 'has_more': True, 'page_token': 'page2'},
                              {'items': [row('b')], 'has_more': False}]
     assert [r['record_id'] for r in pool.pool_rows(reader)] == ['a', 'b']
     reader.fe.side_effect = [{'items': [], 'has_more': True, 'page_token': 'same'}] * 2
     with pytest.raises(RuntimeError, match='分页'):
         pool.pool_rows(reader)
+
+
+def test_test_pool_reads_only_the_pinned_record():
+    reader = Mock(test_record='rec136', pool_table=pool.TEST_POOL)
+    reader.fe.return_value = {'record': row('rec136')}
+    assert pool.pool_rows(reader) == [row('rec136')]
+    reader.fe.assert_called_once_with(
+        'GET', f'bitable/v1/apps/{pool.APP}/tables/{pool.TEST_POOL}/records/rec136',
+        params={'user_id_type': 'open_id'},
+    )
+    reader.fe.return_value = {'record': row('another')}
+    with pytest.raises(ValueError, match='ID'):
+        pool.pool_rows(reader)
+
+
+def test_selective_opt_in_claims_current_roles_without_freezing_stale_references(setup):
+    scheduler, rows, launched, *_ = setup
+    scheduler.selective = True
+    selected = rows[0]
+    selected['fields']['要替换的人物'] = ['C3']
+    tick(scheduler)
+    assert [record['record_id'] for record, _ in launched] == ['a1', 'b']
+    admission = launched[0][1].admission
+    assert claimed_row(selected, admission['signature'], admission['portraits'], True)
+    selected['fields']['人物参考图'][0]['file_token'] = 'new-picture'
+    assert claimed_row(selected, admission['signature'], admission['portraits'], True) is None
+    selected['fields']['人物参考图'] = admission['portraits']
+    selected['fields']['要替换的人物'] = ['C2']
+    assert claimed_row(selected, admission['signature'], admission['portraits'], True) is None
 
 
 def test_preparation_does_not_block_scans(setup):
@@ -330,7 +397,8 @@ def test_real_worker_entry_checks_admission_and_uses_its_own_checkpoint(tmp_path
     record_fd = acquire(record_lock_path(tmp_path, 'recWorker'))
     group_fd = acquire(group_lock_path(tmp_path, key))
     args = argparse.Namespace(run_dir=str(tmp_path), worker_record='recWorker', auth_mode='device',
-                              claim_fd=record_fd, group_fd=group_fd)
+                              claim_fd=record_fd, group_fd=group_fd, test_record=None,
+                              reuse_selective_evidence=None, selective_swap=False)
     seen = []
     def execute(runner, current):
         assert runner.ck.path == tmp_path / 'row-checkpoints/recWorker.json'
@@ -557,7 +625,7 @@ def test_wait_note_names_blocker_once_and_preserves_other_slots(setup):
 def test_queue_note_preserves_concurrent_input_or_status_edits(tmp_path):
     from copy import deepcopy
     r = row('waiting')
-    reader = Mock(dir=tmp_path)
+    reader = Mock(dir=tmp_path, pool_table=pool.POOL, selective=False)
     for field, value in [('复刻状态', '已完成'), ('需求状态', '修改中'), ('人物参考图', []), ('执行说明', '人工说明')]:
         current = deepcopy(r['fields']); current[field] = value
         reader.record.return_value = current

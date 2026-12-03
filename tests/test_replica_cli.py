@@ -75,6 +75,38 @@ class SwapTests(unittest.TestCase):
         self.assertTrue(self.run_cli('swap', 'job-a', '--yes')['reused'])
         self.assertEqual(len(self.posts()), 1)
 
+    def test_expected_subset_uses_saved_roles_and_records_one_ticket(self):
+        self.job['cast_members'].append({'source_id': 'C2', 'keep_original': True, 'portrait_ready': False})
+        self.job['segments'][0]['character_ids'] = ['C1', 'C2']
+        arguments = ('swap', 'job-a', '--expect-source-id', 'C1')
+        check = self.run_cli(*arguments, '--check-only')
+        self.assertEqual(check['replace_source_ids'], ['C1'])
+        self.assertEqual(check['keep_source_ids'], ['C2'])
+        self.assertFalse(self.state.exists())
+        self.assertTrue(self.run_cli(*arguments, '--yes')['submitted'])
+        intent = json.loads(self.state.read_text())['video_swaps']['job-a']
+        self.assertEqual(intent['keep_source_ids'], ['C2'])
+        self.assertEqual(intent['replace_source_ids'], ['C1'])
+        self.assertTrue(self.run_cli(*arguments, '--yes')['reused'])
+        with self.assertRaises(ReplicaError) as found:
+            self.run_cli('swap', 'job-a', '--expect-source-id', 'C2', '--yes')
+        self.assertEqual(found.exception.code, 'checkpoint_conflict')
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_ambiguous_exclusions_cannot_submit_generation(self):
+        self.job['cast_members'].append({'source_id': 'C2', 'keep_original': True})
+        self.job['segments'][0]['character_ids'] = ['C1']
+        for role_args in ((), ('--expect-source-id', 'C2'), ('--expect-source-id', 'C3')):
+            with self.subTest(role_args=role_args), self.assertRaises(ReplicaError) as found:
+                self.run_cli('swap', 'job-a', *role_args, '--yes')
+            self.assertEqual(found.exception.code, 'swap_role_mismatch')
+        self.job['segments'][0]['character_ids'] = ['C2']
+        with self.assertRaises(ReplicaError) as found:
+            self.run_cli('swap', 'job-a', '--expect-source-id', 'C1', '--yes')
+        self.assertEqual(found.exception.code, 'swap_role_mismatch')
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.posts())
+
     def test_unknown_submission_is_never_replayed(self):
         for receipt in (requests.Timeout(), {**self.receipt, 'id': 'job-b'}):
             with self.subTest(receipt=receipt):
@@ -85,6 +117,8 @@ class SwapTests(unittest.TestCase):
                     self.run_cli('swap', 'job-a', '--yes')
                 result = self.run_cli('swap', 'job-a', '--yes')
                 self.assertEqual(result['code'], 'result_unknown')
+                forced = self.run_cli('swap', 'job-a', '--yes', '--force-new')
+                self.assertEqual(forced['code'], 'result_unknown')
                 self.assertEqual(len(self.posts()), 1)
 
     def test_preflight_rejects_unready_cast_replacement_rules_and_missing_run_scope(self):
@@ -157,6 +191,73 @@ class SwapTests(unittest.TestCase):
         self.transport.request.side_effect = upload_http
         self.assertEqual(self.run_cli('upload', str(path), '--yes')['accepted'], 1)
         self.assertEqual(len(self.posts()), 1)
+
+
+class WorkspaceSelectiveTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state = Path(directory.name) / 'state.json'
+        self.job = {
+            **ready('job-a'), 'video_route': 'model_swap',
+            'cast_members': [{'source_id': 'C1'}, {'source_id': 'C2', 'portrait_ready': True,
+                                                 'portrait_file': 'portraits/C2.png'}],
+            'segments': [{'index': 1, 'start_s': 0, 'end_s': 2, 'video_file': None, 'character_ids': ['C2']}],
+            'text_replacements_mode': 'custom', 'text_replacements': [],
+        }
+        self.transport = Mock(replica_capabilities=['selective_swap_v1'])
+        self.transport.request.side_effect = self.http
+        self.lost_selection_receipt = False
+
+    def http(self, method, url, **kwargs):
+        if (method, url) == ('GET', BASE_URL + '/api/auth/session'):
+            return response({'user': {'id': 'account-a', 'enabled': True}, 'auth_mode': 'oidc', 'csrf_token': 'csrf-a'})
+        if (method, url) == ('GET', BASE_URL + '/api/jobs/job-a'):
+            return response(self.job)
+        if (method, url) == ('PUT', BASE_URL + '/api/jobs/job-a'):
+            self.assertEqual(kwargs['headers']['X-Replica-CSRF'], 'csrf-a')
+            self.assertEqual(kwargs['headers']['X-Replica-Account'], 'account-a')
+            self.assertEqual(kwargs['json'], {'revision': 8, 'cast_members': [
+                {'source_id': 'C1', 'keep_original': True}, {'source_id': 'C2', 'keep_original': False}]})
+            self.assertEqual(json.loads(self.state.read_text())['swap_selections']['job-a']['stage'], 'intent')
+            self.job['cast_members'][0]['keep_original'] = True
+            self.job['revision'] = 9
+            if self.lost_selection_receipt:
+                raise requests.Timeout()
+            return response(self.job)
+        if (method, url) == ('POST', BASE_URL + '/api/jobs/job-a/actions/videos'):
+            self.assertEqual(kwargs['headers']['X-Replica-Confirm'], 'paid')
+            self.assertEqual(kwargs['headers']['X-Replica-Expected-Roles'], 'C2')
+            self.assertEqual(kwargs['json']['revision'], 9)
+            return response({'id': 'job-a', 'status': 'queued', 'revision': 10, 'queue_ticket': 'workspace-ticket'})
+        self.fail(f'Unexpected request {method} {url}')
+
+    def run_cli(self, *args):
+        parsed = parser().parse_args(['--auth-mode', 'browser', '--checkpoint', str(self.state), *args])
+        return execute(parsed, factory=lambda: ReplicaAPI(self.transport, confirm_paid=getattr(parsed, 'yes', False)))
+
+    def test_workspace_can_save_selected_roles_and_submit_once_without_device_auth(self):
+        planned = self.run_cli('select-roles', 'job-a', '--source-id', 'C2', '--check-only')
+        self.assertEqual(planned['keep_source_ids'], ['C1'])
+        self.assertFalse(planned['saved'])
+        self.assertFalse(self.state.exists())
+        selected = self.run_cli('select-roles', 'job-a', '--source-id', 'C2')
+        self.assertEqual(selected['revision'], 9)
+        self.assertTrue(self.run_cli('swap', 'job-a', '--expect-source-id', 'C2', '--yes')['submitted'])
+        self.assertTrue(self.run_cli('swap', 'job-a', '--expect-source-id', 'C2', '--yes')['reused'])
+        self.assertEqual([c.args[0] for c in self.transport.request.call_args_list if c.args[0] != 'GET'], ['PUT', 'POST'])
+
+    def test_workspace_selection_uses_only_readback_after_timeout(self):
+        self.lost_selection_receipt = True
+        with self.assertRaises(ReplicaError) as timeout:
+            self.run_cli('select-roles', 'job-a', '--source-id', 'C2')
+        self.assertEqual(timeout.exception.code, 'result_unknown')
+        with self.assertRaises(ReplicaError) as unresolved:
+            self.run_cli('swap', 'job-a', '--expect-source-id', 'C2', '--yes')
+        self.assertEqual(unresolved.exception.code, 'result_unknown')
+        readback = self.run_cli('select-roles', 'job-a', '--source-id', 'C2')
+        self.assertTrue(readback['recovered_readonly'])
+        self.assertEqual([c.args[0] for c in self.transport.request.call_args_list if c.args[0] != 'GET'], ['PUT'])
 
 
 class FakeAPI:
