@@ -50,7 +50,7 @@ def test_local_audio_cache_is_verified_and_mixes_without_changing_picture(tmp_pa
     mixed = restore_bgm(prepared, directory / 'bgm.wav', tmp_path / 'mixed.mp4', source_start=0,
                         source_end=1, rights_decision='verified_original_bgm', gain=0.8)
     assert sha256_file(mixed) != sha256_file(prepared)
-    assert inspect_audio(mixed).duration == pytest.approx(1, abs=0.05)
+    assert inspect_audio(mixed).duration == pytest.approx(1, abs=0.005)
     (directory / 'bgm.wav').write_bytes(b'broken cache')
     with pytest.raises(ValueError, match='cache verification failed'):
         separate_audio(master, master, POLICY, tmp_path / 'cache', _separator)

@@ -242,8 +242,8 @@ def restore_bgm(segment, background, output, *, source_start, source_end, rights
     _aligned(music.start, 0, tolerance)
     if source_mix_end > music.duration + tolerance:
         raise ValueError('Background does not cover the verified source window')
+    cut = round((source_mix_end - source_start) * 48000)
     if source_mix_end < source_end:
-        cut = round((source_mix_end - source_start) * 48000)
         voice_filter = ('[0:a]aresample=48000,asplit[story][tail];'
                         f'[story]atrim=end_sample={cut},asetpts=N/SR/TB[voice];'
                         f'[tail]atrim=start_sample={cut},asetpts=N/SR/TB[unmixed];')
@@ -263,7 +263,9 @@ def restore_bgm(segment, background, output, *, source_start, source_end, rights
     graph = (voice_filter + reference_filter
              + f'[1:a]atrim=start={source_start:.9f}:end={source_mix_end:.9f},'
              f'aresample=48000,asetpts=PTS-STARTPTS,volume={gain:.9f}[music];'
-             + mix_inputs + 'alimiter=limit=0.891251:level=0:latency=1' + mixed + end_filter)
+             # Leave silence for FFmpeg versions that truncate the limiter's final frame, then trim to the cut.
+             + mix_inputs + f'apad=whole_len={cut + 4800},alimiter=limit=0.891251:level=0:latency=1,'
+             f'atrim=end_sample={cut},asetpts=N/SR/TB' + mixed + end_filter)
     with _verified_output(output, segment, tolerance=tolerance) as target:
         _run(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-y', *inputs,
               '-filter_complex', graph, '-map', '0:v:0',
