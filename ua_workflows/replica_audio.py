@@ -157,9 +157,10 @@ def _pcm_info(path):
 def verified_audio_cache(entry):
     entry = Path(entry)
     manifest = json.loads((entry / 'manifest.json').read_text())
+    speech_check_enabled = not manifest.get('policy', {}).get('parameters', {}).get('skip_upload_dialogue_check', False)
     if (manifest.get('schema_version') != 2
             or manifest.get('manifest_sha256') != digest({k: v for k, v in manifest.items() if k != 'manifest_sha256'})
-            or manifest.get('status') != 'ready' or manifest.get('speech_verified') is not True
+            or manifest.get('status') != 'ready' or manifest.get('speech_verified') is not speech_check_enabled
             or manifest.get('files') != {name: _file_record(entry / name) for name in _FILES}
             or manifest.get('prepared_sha256') != manifest['files']['swap_input.mp4']['sha256']):
         raise ValueError('Audio cache verification failed. Original evidence is preserved.')
@@ -210,7 +211,8 @@ def separate_audio(source, master, policy, cache_root, separator, *, tolerance=0
                 if sha256_file(source) != source_hash or sha256_file(master) != master_hash:
                     raise ValueError('Audio input changed before cache publication')
                 records = {name: _file_record(candidate / name) for name in _FILES}
-                manifest = {'schema_version': 2, 'status': 'ready', 'speech_verified': True,
+                manifest = {'schema_version': 2, 'status': 'ready',
+                            'speech_verified': not policy['parameters'].get('skip_upload_dialogue_check', False),
                             'master_sha256': master_hash, 'prepared_sha256': records[prepared.name]['sha256'],
                             'policy': policy, 'policy_sha256': policy_hash, 'files': records, 'tracks': tracks,
                             'timeline': {'start': video_start, 'duration': video_duration}}

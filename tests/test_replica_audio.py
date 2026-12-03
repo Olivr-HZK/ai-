@@ -100,6 +100,21 @@ def test_speech_verification_catches_lyrics_and_wrong_time_and_reports_backgroun
         verify_speech(original, _transcript('Please leave the light on', offset=2.0), empty)
 
 
+def test_skipping_upload_dialogue_check_still_checks_background_for_speech(tmp_path, master):
+    empty = {'segments': []}
+    original = _transcript('Please leave the light on')
+    bleed = verify_speech(original, None, _transcript('leave the light', offset=0.3), enforce_dialogue=False)
+    assert bleed['background_dialogue_detected'] is True
+    assert verify_speech(original, None, empty, enforce_dialogue=False)['background_dialogue_detected'] is False
+    assert verify_speech(empty, None, empty, enforce_dialogue=False)['background_dialogue_detected'] is True
+    strict = separate_audio(master, master, POLICY, tmp_path / 'cache', _separator)
+    relaxed = {**POLICY, 'parameters': {'skip_upload_dialogue_check': True}}
+    skipped = separate_audio(master, master, relaxed, tmp_path / 'cache', _separator)
+    assert skipped['speech_verified'] is False and strict['speech_verified'] is True
+    assert skipped['directory'] != strict['directory']
+    assert separate_audio(master, master, relaxed, tmp_path / 'cache', None) == skipped
+
+
 def test_automatic_audio_preserves_original_when_no_sustained_accompaniment(tmp_path, master):
     assert not _sustained_accompaniment([(0.10, 0.002), (0.10, 0.030), (0.10, 0.006)])
     assert _sustained_accompaniment([(0.10, 0.002), (0.11, 0.035), (0.12, 0.035)])

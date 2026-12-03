@@ -20,6 +20,7 @@ MODEL_HASHES = {
     'config.json': '737220a6d958b3ad48e78f840fa991556266983c84ea2ca40e413389c62e4c2f',
     'weights.npz': '2f57d5f3ef473054c638961f90716f4ee415e8108de81313eccb2c5fd62eff0b',
 }
+SKIP_UPLOAD_DIALOGUE_CHECK = '.skip-upload-dialogue-check'
 
 
 class AudioReviewRequired(ValueError):
@@ -70,21 +71,24 @@ def _unmatched(words, matches, side, minimum):
     return windows
 
 
-def verify_speech(original, vocals, background):
-    reference, candidate, residual = map(_words, (original, vocals, background))
-    if len(reference) < 3:
-        raise AudioReviewRequired('speech_unverified', '原音轨的可识别对白不足，需试听确认。')
-    matches = _matches(reference, candidate)
-    missing = _unmatched(reference, matches, 'a', 2)
-    if missing or sum(block.size for block in matches) / len(reference) < 0.90:
-        raise AudioReviewRequired('dialogue_changed', '分离后无法核对全部关键对白，需试听确认。', windows=missing)
-    extra = _unmatched(candidate, matches, 'b', 3)
-    if extra:
-        raise AudioReviewRequired('unexpected_vocals', '人声轨有原对白之外的连续词句，可能混入歌词，需试听确认。',
-                                  windows=extra)
+def verify_speech(original, vocals, background, *, enforce_dialogue=True):
+    reference, residual = map(_words, (original, background))
+    if enforce_dialogue:
+        candidate = _words(vocals)
+        if len(reference) < 3:
+            raise AudioReviewRequired('speech_unverified', '原音轨的可识别对白不足，需试听确认。')
+        matches = _matches(reference, candidate)
+        missing = _unmatched(reference, matches, 'a', 2)
+        if missing or sum(block.size for block in matches) / len(reference) < 0.90:
+            raise AudioReviewRequired('dialogue_changed', '分离后无法核对全部关键对白，需试听确认。', windows=missing)
+        extra = _unmatched(candidate, matches, 'b', 3)
+        if extra:
+            raise AudioReviewRequired('unexpected_vocals', '人声轨有原对白之外的连续词句，可能混入歌词，需试听确认。',
+                                      windows=extra)
     bleed = [[round(residual[block.b][1], 2), round(residual[block.b + block.size - 1][2], 2)]
              for block in _matches(reference, residual) if block.size >= 2]
-    return {'background_dialogue_detected': bool(bleed), 'background_review_windows_seconds': bleed}
+    return {'background_dialogue_detected': bool(bleed) or len(reference) < 3,
+            'background_review_windows_seconds': bleed}
 
 
 def _convert_audio(source, target, channels):
@@ -169,6 +173,9 @@ def prepare_local_audio(source, master, cache, *, whisper, language=None, checkp
     policy = {'version': 'local-vocals-v1', 'separator_identity': identity,
               'parameters': {'language': language, 'detect_music': detect_music, 'mlx_whisper': version('mlx-whisper'),
                              'mlx': version('mlx'), 'asr_model_sha256': MODEL_HASHES['weights.npz']}}
+    skip_dialogue_check = (Path(cache) / SKIP_UPLOAD_DIALOGUE_CHECK).is_file()
+    if skip_dialogue_check:
+        policy['parameters']['skip_upload_dialogue_check'] = True
 
     def separate(original, vocals, background):
         channels = _pcm_info(original)['channels']
@@ -200,8 +207,9 @@ def prepare_local_audio(source, master, cache, *, whisper, language=None, checkp
 
         transcript = recognize(original, language)
         detected_language = transcript['language']
-        validation = verify_speech(transcript, recognize(vocals, detected_language),
-                                  recognize(background, detected_language))
+        vocals_transcript = None if skip_dialogue_check else recognize(vocals, detected_language)
+        validation = verify_speech(transcript, vocals_transcript, recognize(background, detected_language),
+                                   enforce_dialogue=not skip_dialogue_check)
         return {'audio_preflight': 'dialogue_only', **validation}
 
     return separate_audio(source, master, policy, cache, separate)
