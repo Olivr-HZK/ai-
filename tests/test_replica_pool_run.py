@@ -1107,3 +1107,22 @@ def test_existing_upload_intent_reuses_exact_audio_input_after_policy_change(run
     assert runner.upload_swap_source(source, checkpoint) == 'job-1'
     runner.prepare_swap_audio.assert_not_called()
     runner.cli.assert_called_once_with('upload', str(prepared), '--yes', checkpoint=checkpoint)
+
+
+def test_bgm_off_uses_a_separate_original_upload_after_prior_audio_preparation(runner, monkeypatch):
+    monkeypatch.setitem(pool.ENV, 'REPLICA_POOL_DISABLE_BGM', '1')
+    monkeypatch.setitem(pool.ENV, 'REPLICA_POOL_AUDIO_PYTHON', 'configured')
+    video, portraits, key = setup_swap(runner)
+    legacy = pool.Checkpoint(runner.dir / 'ck' / f'{key}.json', runner.auth['account_id'])
+    legacy.put('uploads', 'legacy', {'stage': 'uploaded',
+               'identity': {'path': str(runner.dir / 'audio-cache' / 'old-input.mp4')}})
+    runner.upload_swap_source = Mock(side_effect=RuntimeError('stop before upload'))
+    with pytest.raises(RuntimeError, match='stop before upload'):
+        runner.swap({'path': video}, 'new-row', portraits)
+    runner.upload_swap_source.assert_called_once_with(video, runner.dir / 'ck' / f'{key}-original-audio.json')
+    legacy.put('uploads', 'legacy', {'stage': 'upload_unknown',
+               'identity': {'path': str(runner.dir / 'audio-cache' / 'old-input.mp4')}})
+    runner.upload_swap_source.reset_mock()
+    with pytest.raises(pool.MultiPersonUnsupported, match='历史去配乐上传回执未知'):
+        runner.swap({'path': video}, 'new-row', portraits)
+    runner.upload_swap_source.assert_not_called()

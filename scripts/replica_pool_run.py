@@ -747,6 +747,23 @@ class Runner:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(value, ensure_ascii=False, indent=1))
 
+    @property
+    def bgm_disabled(self):
+        return ENV.get('REPLICA_POOL_DISABLE_BGM') == '1'
+
+    def original_audio_checkpoint(self, checkpoint, alternate, *, prepared=False):
+        uploads = list(checkpoint.data.get('uploads', {}).values())
+        cache = self.dir.resolve() / 'audio-cache'
+        prepared = prepared or any(
+            Path(path).resolve().is_relative_to(cache)
+            for receipt in uploads if (path := (receipt.get('identity') or {}).get('path'))
+        )
+        if not prepared:
+            return checkpoint
+        if any(r.get('stage') in {'upload_intent', 'upload_unknown'} for r in uploads):
+            raise MultiPersonUnsupported('原视频的历史去配乐上传回执未知，请先核对原任务。')
+        return alternate
+
     @contextmanager
     def video_lock(self, key):
         path = self.dir / 'locks' / f'{key}.lock'
@@ -811,7 +828,7 @@ class Runner:
                     or not saved.is_file() or sha256_file(saved) != identity['sha256']):
                 raise MultiPersonUnsupported('换人上传回执与原文件不匹配，请先核对原任务')
             source = saved
-        elif ENV.get('REPLICA_POOL_AUDIO_PYTHON'):
+        elif ENV.get('REPLICA_POOL_AUDIO_PYTHON') and not self.bgm_disabled:
             source = self.prepare_swap_audio(source, source_sha, cache)
         if source.is_relative_to(cache / source_sha):
             self.swap_audit['audio_job_input'] = {'path': str(source), 'master_sha256': source_sha,
@@ -861,10 +878,26 @@ class Runner:
         """同一视频共用一个任务：第一次分析+换人，之后换参考图并 force_new 重新生成。"""
         key = hashlib.sha256(Path(master['path']).read_bytes()).hexdigest()[:16]
         with self.video_lock(key):
-            cache = self.job_state(key)
-            job = cache.get('job_id')
             owned = Checkpoint(self.dir / 'ck' / f'{tag}.json', self.auth['account_id'])
             paid = owned.data.get('video_swaps') or {}
+            legacy_key = key
+            cache = self.job_state(key)
+            original_audio_key = key + '-original-audio'
+            if paid and self.job_state(original_audio_key).get('job_id') in paid:
+                key = original_audio_key
+            elif self.bgm_disabled and not paid:
+                source_ck = self.dir / 'ck' / f'{key}.json'
+                original_audio_ck = source_ck.with_name(original_audio_key + '.json')
+                chosen = self.original_audio_checkpoint(
+                    Checkpoint(source_ck, self.auth['account_id']),
+                    Checkpoint(original_audio_ck, self.auth['account_id']),
+                    prepared=bool(cache.get('audio_job_input')),
+                )
+                if chosen.path == original_audio_ck:
+                    key = original_audio_key
+            if key != legacy_key:
+                cache = self.job_state(key)
+            job = cache.get('job_id')
             if paid and job not in paid and (not cast_row or not job):
                 raise MultiPersonUnsupported('原生成回执与当前任务不一致，停止恢复，未重新提交')
             source_checkpoints = self.dir / 'ck'
@@ -1074,7 +1107,7 @@ class Runner:
             finally:
                 partial.unlink(missing_ok=True)
         self.swap_audit.update(stage='成品拼接', tag=tag, filename=filename)
-        if post and cache.get('audio_job_input'):
+        if post and cache.get('audio_job_input') and not self.bgm_disabled:
             with TemporaryDirectory(prefix=f'{tag}-audio-', dir=out.parent) as scratch:
                 mixed = self.restore_swap_music(out, story_end, cache['audio_job_input'], Path(scratch) / 'mixed.mp4')
                 extra = post(job, mixed, story_end, src_lang)
@@ -1281,6 +1314,17 @@ class Runner:
         checkpoint = Checkpoint(self.dir / 'ck' / f'{tag}.json', authorization['account_id'])
         scope = self.dir / 'selective-sources' / f'{identifier(rid)}-{sha256_file(source)}.json'
         source_checkpoint = Checkpoint(scope, authorization['account_id'])
+        paid = checkpoint.data.get('video_swaps') or {}
+        if paid or self.bgm_disabled:
+            raw_path = scope.with_name(scope.stem + '-original-audio.json')
+            raw = Checkpoint(raw_path, authorization['account_id'])
+            if paid:
+                if any(job in paid for receipt in raw.data.get('uploads', {}).values() for job in receipt.get('ids', [])):
+                    source_checkpoint = raw
+            else:
+                previous = source_checkpoint.get('selective', 'source') or {}
+                source_checkpoint = self.original_audio_checkpoint(
+                    source_checkpoint, raw, prepared=previous.get('sha256') != previous.get('master_sha256'))
         if not self.reuse_evidence:
             pending = unresolved_row_receipts(self.dir, rid, ignore_checkpoint=checkpoint.path, ignore_delivery_tag=tag)
             if pending:
@@ -1317,13 +1361,13 @@ class Runner:
             return dict(zip(mapping, images))
 
         def prepare_audio(path, digest):
-            if ENV.get('REPLICA_POOL_AUDIO_PYTHON'):
+            if ENV.get('REPLICA_POOL_AUDIO_PYTHON') and not self.bgm_disabled:
                 return self.prepare_swap_audio(path, digest, self.dir.resolve() / 'audio-cache')
             return path
 
         def deliver_media(segments, windows, language, uploaded, directory):
             tail, start = (source, windows[-1][1]) if videos else (self.cta_for(language)[0], 0)
-            restore_music = uploaded['master_sha256'] != uploaded['sha256']
+            restore_music = uploaded['master_sha256'] != uploaded['sha256'] and not self.bgm_disabled
             final_path = directory / 'finished.mp4'
             with TemporaryDirectory(prefix='assemble-', dir=directory) as temporary:
                 working = Path(temporary)
@@ -1817,12 +1861,13 @@ def review_changed_claim(reader, row, claim):
         ids = {job for data in row_receipts(reader.dir, rid)
                for job, receipt in data.get('video_swaps', {}).items() if receipt.get('stage') == 'confirmed'}
         old_key = claim.get('video_key', '')[:16]
-        old_upload = Checkpoint(reader.dir / 'ck' / (old_key + '.json'), reader.auth['account_id'])
-        for receipt in old_upload.data.get('uploads', {}).values():
-            if receipt.get('identity', {}).get('path') == claim.get('source_path'):
-                if receipt.get('stage') in {'upload_intent', 'upload_unknown'}:
-                    raise MultiPersonUnsupported('上次原视频上传回执未知')
-                ids.update(receipt.get('ids') or [])
+        for source_key in (old_key, old_key + '-original-audio'):
+            old_upload = Checkpoint(reader.dir / 'ck' / (source_key + '.json'), reader.auth['account_id'])
+            for receipt in old_upload.data.get('uploads', {}).values():
+                if receipt.get('identity', {}).get('path') == claim.get('source_path'):
+                    if receipt.get('stage') in {'upload_intent', 'upload_unknown'}:
+                        raise MultiPersonUnsupported('上次原视频上传回执未知')
+                    ids.update(receipt.get('ids') or [])
         from ua_workflows.replica_studio_api import BUSY as PLATFORM_BUSY
         if ids and reader.api.authenticate()['account_id'] != reader.auth['account_id']:
             raise RuntimeError('调度账号与原断点不一致')
