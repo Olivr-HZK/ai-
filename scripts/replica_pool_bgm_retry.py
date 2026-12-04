@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import sys
 from tempfile import TemporaryDirectory
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -66,7 +67,22 @@ def find_rejection(runner, rid, preferred):
                 yield checkpoint, job, prior
 
 
-def run(runner, rid, audio_entry, *, check_only=False):
+def wait_for_analysis(runner, job):
+    deadline = time.monotonic() + 1500
+    while time.monotonic() < deadline:
+        try:
+            return wait_for_job(runner.api, job, runner.check_claim,
+                                lambda item: (item.get('step_states') or {}).get('analysis') == 'done',
+                                '去配乐任务仍在分析', deadline - time.monotonic())
+        except ReplicaError as error:
+            if error.code not in {'read_failed', 'temporarily_rejected', 'rate_limited'} and (
+                    not error.status or error.status < 500):
+                raise
+            time.sleep(min(max(8, error.retry_after or 0), max(0, deadline - time.monotonic())))
+    raise ReplicaError('read_failed', '去配乐任务分析尚未确认，保留原任务继续查询')
+
+
+def run(runner, rid, audio_entry, *, check_only=False, analyze_only=False):
     root = runner.dir
     claim = read(root / 'scheduler' / 'records' / f'{rid}.json')
     sha = claim['video_key']
@@ -146,18 +162,22 @@ def run(runner, rid, audio_entry, *, check_only=False):
 
         prior = checkpoint.get('video_swaps', job)
         if not prior:
-            state = wait_for_job(runner.api, job, runner.check_claim,
-                                 lambda item: (item.get('step_states') or {}).get('analysis') == 'done',
-                                 '去配乐任务仍在分析', 1500)
+            state = wait_for_analysis(runner, job)
             cast = runner.ordered_cast(state.get('cast_members'))
             if len(cast) != 1 or any(cast[0].get(k) != old_cast[0].get(k) for k in ('source_id', 'source_gender')):
                 raise ValueError('去配乐版分析的人物无法与原任务对应')
+            if analyze_only:
+                save_private(journal, {'plan': plan, 'phase': 'analysis_complete', 'job': job})
+                print(rid, 'replacement analysis confirmed', job, flush=True)
+                return
             runner.cli('portrait', job, str(prepared_ref), '--source-id', 'C1', '--replace', checkpoint=checkpoint_path)
             checkpoint = Checkpoint(checkpoint_path, runner.auth['account_id'])
             checkpoint.put('portrait_roles', job, ['C1'])
             runner.cli('swap', job, '--yes', checkpoint=checkpoint_path)
         else:
             runner.check_recovery(job, runner.api.job(job), {'C1': prepared_ref}, prior, checkpoint)
+            if analyze_only:
+                return
         save_private(journal, {'plan': plan, 'phase': 'generate', 'job': job})
         print(rid, 'replacement generation submitted', job, flush=True)
         runner.wait_swap(job, tag)
@@ -179,13 +199,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('record_id', type=identifier)
     parser.add_argument('verified_audio_entry', type=Path)
-    parser.add_argument('--check-only', action='store_true')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--check-only', action='store_true')
+    modes.add_argument('--analyze-only', action='store_true')
     args = parser.parse_args()
     root = Path('data/replica-pool-run').resolve()
     account = read(root / 'scheduler' / 'account.json')['account_id']
     api = ReplicaAPI.configured(auth_mode='device', expected_account=account, confirm_paid=True)
     runner = Runner(root, Feishu(), api, api.authenticate(), False, auth_mode='device', selective=True)
-    run(runner, args.record_id, args.verified_audio_entry.resolve(), check_only=args.check_only)
+    run(runner, args.record_id, args.verified_audio_entry.resolve(),
+        check_only=args.check_only, analyze_only=args.analyze_only)
 
 
 if __name__ == '__main__':

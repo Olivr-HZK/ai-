@@ -740,6 +740,18 @@ def test_upload_404_recovers_only_a_verified_source_without_resubmitting(runner)
     runner.api.source_matches.assert_called_once_with('found', 'upload.mp4', 5, sha256_file(path))
 
 
+def test_bgm_replacement_rechecks_original_analysis_after_service_interruption(runner):
+    from scripts import replica_pool_bgm_retry as recovery
+
+    ready = {'step_states': {'analysis': 'done'}}
+    unavailable = pool.ReplicaError('http_error', 'temporarily unavailable', 503)
+    with patch.object(recovery, 'wait_for_job', side_effect=[unavailable, ready]) as wait:
+        with patch.object(recovery.time, 'sleep'):
+            assert recovery.wait_for_analysis(runner, 'replacement') == ready
+    assert [attempt.args[1] for attempt in wait.call_args_list] == ['replacement', 'replacement']
+    runner.api.upload.assert_not_called()
+
+
 def test_unknown_attachment_is_never_reuploaded(runner):
     file = delivery(runner); runner.attach.side_effect = TimeoutError('unconfirmed')
     with pytest.raises(TimeoutError): runner.deliver_swap('row', [file], ['out.mp4'], 'done')
