@@ -241,6 +241,84 @@ def test_new_pool_portraits_pair_by_gender_in_either_attachment_order(runner):
     assert not (runner.dir / 'cast-reviews' / 'rec-pair.json').exists()
 
 
+def test_analyzed_single_role_can_continue_after_a_prior_review(runner):
+    row = {'record_id': 'rec-single', 'fields': {}}
+    state = {'cast_members': members('male')}
+    with pytest.raises(pool.CastInputNeeded):
+        runner.reviewed_portraits(row, 'offline-job', state, [], approved=False)
+    path = runner.dir / 'portrait.png'
+    with patch.object(pool, 'detect_gender', return_value='male'):
+        assert runner.reviewed_portraits(row, 'offline-job', state, [path], approved=False) == {'C1': path}
+    with patch.object(pool, 'detect_gender', return_value='female'):
+        with pytest.raises(pool.MultiPersonUnsupported, match='角色性别对不上'):
+            runner.reviewed_portraits(row, 'offline-job', state, [path], approved=False)
+
+
+def test_adopted_single_role_uses_verified_table_job_before_an_unknown_upload(runner, monkeypatch):
+    monkeypatch.setitem(pool.ENV, 'REPLICA_POOL_DISABLE_BGM', '1')
+    video, paths, key = setup_swap(runner)
+    (runner.dir / 'jobs' / f'{key}.json').unlink()
+    old_path = runner.dir / 'ck' / f'{key}.json'
+    pool.Checkpoint(old_path, 'offline').put('uploads', 'old-request', {
+        'stage': 'upload_unknown', 'identity': {'path': str(runner.dir / 'audio-cache' / 'old.mp4')}})
+    before = old_path.read_bytes()
+    state = {'status': 'analysis_review', 'last_action': 'analyze', 'revision': 22,
+             'step_states': {'analysis': 'done'}, 'source_file': 'source.mp4',
+             'cast_members': members('male'),
+             'segments': [{'index': 1, 'start_s': 0, 'end_s': 5, 'video_file': None}]}
+    runner.api.job.return_value = state
+    runner.api.source_matches.return_value = True
+    runner.cli.side_effect = None
+    runner.wait_swap = Mock()
+    runner.collect_swap = Mock(return_value='finished')
+    row = {'record_id': 'rec-single', 'fields': {
+        'Replica任务ID': 'analyzed-job', '原视频': [{'name': video.name}],
+    }}
+    with patch.object(pool, 'detect_gender', return_value='male'):
+        assert runner.swap({'path': video}, 'rec-single', paths[:1], cast_row=row) == 'finished'
+    assert [call.args[:2] for call in runner.cli.call_args_list] == [
+        ('portrait', 'analyzed-job'), ('swap', 'analyzed-job')]
+    runner.api.source_matches.assert_called_once_with('analyzed-job', 'source.mp4', video.stat().st_size,
+                                                      sha256_file(video))
+    assert runner.job_state(key)['job_id'] == 'analyzed-job'
+    assert old_path.read_bytes() == before
+
+
+def test_row_analysis_with_different_source_is_held_without_dispatch(runner):
+    video, paths, key = setup_swap(runner)
+    (runner.dir / 'jobs' / f'{key}.json').unlink()
+    runner.api.job.return_value = {'status': 'analysis_review', 'last_action': 'analyze', 'revision': 22,
+             'step_states': {'analysis': 'done'}, 'source_file': 'source.mp4',
+             'cast_members': members('male'),
+             'segments': [{'index': 1, 'start_s': 0, 'end_s': 5, 'video_file': None}]}
+    runner.api.source_matches.return_value = False
+    row = {'record_id': 'rec-single', 'fields': {'Replica任务ID': 'another-job', '原视频': [{}]}}
+    with pytest.raises(pool.MultiPersonUnsupported, match='原视频与飞书附件不一致'):
+        runner.swap({'path': video}, 'rec-single', paths[:1], cast_row=row)
+    runner.cli.assert_not_called()
+    assert runner.job_state(key) == {}
+
+
+def test_analysis_read_failure_rechecks_original_task_before_advancing(runner):
+    video, portraits, key = setup_swap(runner)
+    waiting = {'status': 'analyzing', 'step_states': {'analysis': 'running'}}
+    ready = {'status': 'analysis_review', 'step_states': {'analysis': 'done'},
+             'cast_members': members('male'),
+             'segments': [{'index': 1, 'start_s': 0, 'end_s': 5, 'video_file': None}]}
+    runner.save_job(key, {'job_id': 'offline-job', 'analysis_pending': True})
+    runner.api.job.side_effect = [waiting, ready]
+    runner.cli.side_effect = [
+        pool.CommandFailure(('status', 'offline-job', '--wait-for', 'analysis'), {'code': 'step_failed'}, ''),
+        {}, {},
+    ]
+    runner.wait_swap = Mock()
+    runner.collect_swap = Mock(return_value='finished')
+    with patch.object(pool, 'detect_gender', return_value='male'):
+        assert runner.swap({'path': video}, 'row', portraits[:1], cast_row={'record_id': 'row', 'fields': {}}) == 'finished'
+    assert [call.args[0] for call in runner.cli.call_args_list] == ['status', 'portrait', 'swap']
+    assert not runner.job_state(key).get('analysis_pending')
+
+
 def test_three_roles_pause_then_bind_reviewed_order_and_refresh_changed_analysis(runner):
     _, paths, _ = setup_swap(runner)
     state = {'cast_members': [members('female', 'male', 'male')[i] for i in (0, 2, 1)],
@@ -953,6 +1031,7 @@ def test_failed_shared_swap_replaces_upload_once_without_overwriting_receipts(ru
     failed = {'status': 'error', 'queue_ticket': 'previous-ticket', 'last_action': 'videos',
               'step_states': {'analysis': 'done'}, 'dashboard': {'running': False}}
     ready = runner.api.job.return_value
+    ready['step_states'] = {'analysis': 'done'}
     runner.api.job.side_effect = lambda job: failed if job == 'offline-job' else ready
     if not cached:
         (runner.dir / 'jobs' / f'{key}.json').unlink()

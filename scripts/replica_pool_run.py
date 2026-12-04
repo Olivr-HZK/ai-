@@ -30,10 +30,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ua_workflows.replica_pool_languages import POOL, TEST_POOL, PoolFeishu as Feishu, target_languages  # noqa: E402
 from ua_workflows.social_chat_mixed_delivery import upload  # noqa: E402
-from ua_workflows.replica_studio_api import ReplicaAPI, ReplicaError, identifier, media_url  # noqa: E402
+from ua_workflows.replica_studio_api import ReplicaAPI, ReplicaError, identifier, media_url, step_state  # noqa: E402
 from ua_workflows.replica_cli import Checkpoint  # noqa: E402
 from ua_workflows.replica_logo_workflow import _fetch_asset  # noqa: E402
 from ua_workflows.replica_translation import translate_many  # noqa: E402
+from ua_workflows.replica_swap import swap_status  # noqa: E402
 from ua_workflows.replica_cast_analysis import localize_cast_text  # noqa: E402
 from ua_workflows.replica_studio_api import (  # noqa: E402
     PORTRAIT_MAX_BYTES, PORTRAIT_MIN_SIDE, prepare_portrait, save_private,
@@ -206,6 +207,7 @@ class Runner:
         self.expected_signature = None
         self.expected_source_sha = None
         self.active_record = None
+        self.adopted_job_id = None
         self.swap_audit = {}
         self.claim_portraits = None
         self.expected_status = None
@@ -271,7 +273,8 @@ class Runner:
             raise ClaimReadFailed('暂时无法核对飞书当前输入，等待重新领取') from error
         if (not claimed_row(row, self.expected_signature, self.claim_portraits, self.selective)
                 or text(row['fields'].get('需求状态')) != '已验收'
-                or text(row['fields'].get('复刻状态')) != self.expected_status):
+                or text(row['fields'].get('复刻状态')) != self.expected_status
+                or (self.adopted_job_id and text(row['fields'].get('Replica任务ID')) != self.adopted_job_id)):
             raise ClaimChanged('领取后飞书输入、审批或执行状态已变化，交还调度器核对当前记录')
         return row
 
@@ -617,7 +620,7 @@ class Runner:
                            if isinstance(cell, list) else text(cell))
         confirmed = approved and same_analysis and current_listing == snapshot['listing']
 
-        if len(cast) == 1 and len(portraits) == 1 and (not saved or confirmed):
+        if len(cast) == 1 and len(portraits) == 1:
             try:
                 return self.map_portraits(cast, portraits, allow_unknown_gender=approved,
                                           confirmed_cast=confirmed)
@@ -744,8 +747,33 @@ class Runner:
 
     def save_job(self, key, value):
         path = self.dir / 'jobs' / f'{key}.json'
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(value, ensure_ascii=False, indent=1))
+        save_private(path, value)
+
+    def adopt_row_analysis(self, row, source):
+        fields = row['fields'] if row else {}
+        job_id = text(fields.get('Replica任务ID'))
+        if not job_id or len(fields.get('原视频') or []) != 1 or fields.get('复刻结果'):
+            return None
+        job_id = identifier(job_id)
+        self.adopted_job_id = job_id
+        self.check_claim()
+        state = self.api.job(job_id)
+        phase, segments = swap_status(state)
+        cast = state.get('cast_members') or []
+        revision = state.get('revision')
+        if (type(revision) is not int or step_state(state, 'analysis') != 'ready'
+                or state.get('last_action') not in {'auto_analyze', 'analyze', 'upload'}
+                or phase != 'waiting' or not segments or state.get('final_file') or state.get('completed_videos')
+                or not cast or any(p.get('portrait_file') or p.get('keep_original') for p in cast)
+                or any(part.get('video_file') for part in segments)):
+            raise MultiPersonUnsupported('本行 Replica 任务还未完成分析、已有参考图或已有生成记录，请核对原任务。')
+        source = Path(source)
+        if not self.api.source_matches(job_id, state.get('source_file'), source.stat().st_size, sha256_file(source)):
+            raise MultiPersonUnsupported('本行 Replica 任务的原视频与飞书附件不一致，请核对原任务。')
+        self.check_claim()
+        if self.api.job(job_id).get('revision') != revision:
+            raise ReplicaError('read_failed', '核对原视频时 Replica 任务发生变化，请沿原任务再核对')
+        return {'job_id': job_id, 'swaps': 0, 'analysis_record_id': row['record_id']}, state
 
     @property
     def bgm_disabled(self):
@@ -882,10 +910,21 @@ class Runner:
             paid = owned.data.get('video_swaps') or {}
             legacy_key = key
             cache = self.job_state(key)
+            state = None
+            table_job = text((cast_row or {}).get('fields', {}).get('Replica任务ID'))
             original_audio_key = key + '-original-audio'
             if paid and self.job_state(original_audio_key).get('job_id') in paid:
                 key = original_audio_key
-            elif self.bgm_disabled and not paid:
+            elif not paid and table_job and table_job != cache.get('job_id'):
+                raw_cache = self.job_state(original_audio_key)
+                if (not cache.get('job_id') or cache.get('analysis_pending')) and (
+                        not raw_cache.get('job_id') or raw_cache.get('analysis_pending')):
+                    adopted = self.adopt_row_analysis(cast_row, master['path'])
+                    if adopted:
+                        cache, state = adopted
+                        self.save_job(key, cache)
+                        print('  复用本行已完成的 Replica 分析', cache['job_id'], flush=True)
+            if self.bgm_disabled and not paid and not cache.get('analysis_record_id'):
                 source_ck = self.dir / 'ck' / f'{key}.json'
                 original_audio_ck = source_ck.with_name(original_audio_key + '.json')
                 chosen = self.original_audio_checkpoint(
@@ -906,7 +945,11 @@ class Runner:
                 cache = {'job_id': job, 'swaps': 0, 'analysis_pending': True}
                 if self.swap_audit.get('audio_job_input'):
                     cache['audio_job_input'] = self.swap_audit.pop('audio_job_input')
-            state = self.api.job(job)
+                self.save_job(key, cache)
+            if cast_row and cache.get('analysis_record_id') == cast_row['record_id']:
+                self.adopted_job_id = job
+                self.check_claim()
+            state = state if state is not None else self.api.job(job)
             # A terminal task can still supply a role list. Stop for confirmation
             # before re-uploading this source or acting on an older billing receipt.
             if cast_row and state.get('cast_members') and (state.get('status') in {'error', 'interrupted'}
@@ -915,7 +958,7 @@ class Runner:
             if paid and job not in paid:
                 raise MultiPersonUnsupported('原生成回执与当前任务不一致，停止恢复，未重新提交')
             if state.get('status') in {'error', 'interrupted'}:
-                if paid or not self.shared_swap_is_terminal(job, state):
+                if paid or self.adopted_job_id or not self.shared_swap_is_terminal(job, state):
                     raise self.failed_swap(job, tag, state)
                 # Keep the old upload and all paid receipts. The replacement has a
                 # stable journal so a crash or unknown upload cannot cause replay.
@@ -930,12 +973,21 @@ class Runner:
                 self.save_job(key, cache)
                 print('  已隔离其他记录的失败任务，沿用新上传回执', retired, job, flush=True)
             if cache.get('analysis_pending'):
-                self.cli('status', job, '--wait-for', 'analysis', '--timeout', '1500', '--interval', '6')
-                cache.pop('analysis_pending')
-                self.save_job(key, cache)
-                state = self.api.job(job)
+                if step_state(state, 'analysis') != 'ready':
+                    try:
+                        self.cli('status', job, '--wait-for', 'analysis', '--timeout', '1500', '--interval', '6')
+                    except CommandFailure:
+                        state = self.api.job(job)
+                        if state.get('status') not in {'error', 'interrupted'} and step_state(state, 'analysis') != 'ready':
+                            raise
+                    else:
+                        state = self.api.job(job)
                 if state.get('status') in {'error', 'interrupted'}:
                     raise self.failed_swap(job, tag, state)
+                if step_state(state, 'analysis') != 'ready':
+                    raise ReplicaError('read_failed', '暂时无法确认已完成分析，保留原任务')
+                cache.pop('analysis_pending')
+                self.save_job(key, cache)
             force = any(bool(seg.get('video_file')) for seg in (state.get('segments') or []))
             job_src = ((state.get('translation') or {}).get('source_language') or '')
             wanted = [code for code in (languages or []) if code]
@@ -1250,6 +1302,7 @@ class Runner:
 
     # ---------- 主流程 ----------
     def run_row(self, row):
+        self.adopted_job_id = None
         self.swap_audit = {'record_id': row['record_id'], 'name': text(row['fields'].get('需求名称'))}
         path = record_lock_path(self.dir, row['record_id'])
         fd = self.claim_fd if self.claim_fd is not None else acquire(path)
