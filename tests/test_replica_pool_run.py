@@ -752,6 +752,23 @@ def test_bgm_replacement_rechecks_original_analysis_after_service_interruption(r
     runner.api.upload.assert_not_called()
 
 
+def test_bgm_replacement_aligns_small_platform_frame_drift(runner):
+    from scripts import replica_pool_bgm_retry as recovery
+
+    source = runner.dir / 'short-picture.mp4'
+    subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+                    'testsrc2=size=160x96:rate=24:duration=0.9', '-f', 'lavfi', '-i',
+                    'sine=frequency=440:duration=1', '-c:v', 'libx264', '-c:a', 'aac', str(source)],
+                   check=True, env=pool.ENV)
+    corrected = recovery.align_story_for_music(source, 1.0, runner.dir / 'aligned.mp4')
+    streams = recovery._streams(corrected)
+    assert corrected != source
+    assert all(recovery._timing(recovery._one(streams, kind))[0] == pytest.approx(1, abs=0.025)
+               for kind in ('video', 'audio'))
+    with pytest.raises(ValueError, match='超过四帧'):
+        recovery.align_story_for_music(source, 1.25, runner.dir / 'reject.mp4')
+
+
 def test_unknown_attachment_is_never_reuploaded(runner):
     file = delivery(runner); runner.attach.side_effect = TimeoutError('unconfirmed')
     with pytest.raises(TimeoutError): runner.deliver_swap('row', [file], ['out.mp4'], 'done')

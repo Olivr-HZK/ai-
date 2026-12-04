@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+from fractions import Fraction
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
@@ -15,10 +17,10 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts.replica_pool_run import (  # noqa: E402
-    Feishu, Runner, acquire, group_lock_path, input_signature, pool_rows, record_lock_path, text,
+    ENV, Feishu, Runner, acquire, group_lock_path, input_signature, pool_rows, record_lock_path, text,
     unresolved_row_receipts,
 )
-from ua_workflows.replica_audio import verified_audio_cache  # noqa: E402
+from ua_workflows.replica_audio import _one, _streams, _timing, verified_audio_cache  # noqa: E402
 from ua_workflows.replica_cli import Checkpoint, upload_many  # noqa: E402
 from ua_workflows.replica_error_messages import is_audio_copyright_rejection  # noqa: E402
 from ua_workflows.replica_pool_selective import wait_for_job  # noqa: E402
@@ -80,6 +82,29 @@ def wait_for_analysis(runner, job):
                 raise
             time.sleep(min(max(8, error.retry_after or 0), max(0, deadline - time.monotonic())))
     raise ReplicaError('read_failed', '去配乐任务分析尚未确认，保留原任务继续查询')
+
+
+def align_story_for_music(story, story_end, output):
+    streams = _streams(story)
+    video = _one(streams, 'video')
+    video_duration, video_start = _timing(video)
+    audio_duration, audio_start = _timing(_one(streams, 'audio'))
+    rate = Fraction(video['avg_frame_rate'])
+    errors = abs(video_duration - story_end), abs(audio_duration - video_duration)
+    if (not 0 < rate <= 240 or max(abs(video_start), abs(audio_start)) > 0.05
+            or max(errors) > max(0.05, float(4 / rate))):
+        raise ValueError('换人片段与原视频时间轴相差超过四帧，需核对后再补回配乐')
+    if max(errors) <= 0.05:
+        return story
+    frames = round(story_end * rate)
+    pad = max(0, story_end - video_duration) + float(1 / rate)
+    subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-i', str(story),
+                    '-map', '0:v:0', '-map', '0:a:0',
+                    '-vf', f'fps={rate},tpad=stop_mode=clone:stop_duration={pad:.9f},trim=end_frame={frames},setpts=PTS-STARTPTS',
+                    '-af', f'aresample=48000,apad,atrim=duration={story_end:.9f},asetpts=PTS-STARTPTS',
+                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
+                    str(output)], check=True, env=ENV)
+    return output
 
 
 def run(runner, rid, audio_entry, *, check_only=False, analyze_only=False):
@@ -183,11 +208,16 @@ def run(runner, rid, audio_entry, *, check_only=False, analyze_only=False):
         runner.wait_swap(job, tag)
 
         def assemble(_job, story, story_end, _language):
-            return runner.assemble(story, source, tag, second_start=story_end)
+            end = float(story_end)
+            with TemporaryDirectory(prefix=f'{tag}-audio-', dir=story.parent) as scratch:
+                directory = Path(scratch)
+                aligned = align_story_for_music(story, end, directory / 'aligned.mp4')
+                mixed = runner.restore_swap_music(aligned, end, audio, directory / 'mixed.mp4')
+                return runner.assemble(mixed, source, tag, second_start=end)
 
         ports_sig = hashlib.sha256(sha256_file(ref).encode()).hexdigest()[:16]
         _, _, _, _, final = runner.collect_swap(
-            job, tag, assemble, {'audio_job_input': audio}, tag, ports_sig, restore_prepared_audio=True)
+            job, tag, assemble, {}, tag, ports_sig, restore_prepared_audio=True)
         runner.save_result(tag, sha[:16], ports_sig, job, [final])
         runner.deliver_swap(rid, [final], [f"{text(fields.get('需求名称'))}.mp4"], '换人成品已交付。',
                             binding_job_id=job)
@@ -196,6 +226,7 @@ def run(runner, rid, audio_entry, *, check_only=False, analyze_only=False):
 
 
 def main():
+    os.environ['PATH'] = ENV['PATH']
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('record_id', type=identifier)
     parser.add_argument('verified_audio_entry', type=Path)
