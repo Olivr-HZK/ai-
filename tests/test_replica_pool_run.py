@@ -700,6 +700,46 @@ def test_delivery_reuses_confirmed_upload_and_write(runner):
     runner.attach.assert_called_once(); runner.put.assert_called_once()
 
 
+def test_rebound_delivery_writes_only_new_binding_and_final_result(runner):
+    file = delivery(runner)
+    with pytest.raises(pool.MultiPersonUnsupported, match='新任务与成品'):
+        runner.deliver_swap('row', [file], ['final.mp4'], 'done',
+                            saved_generation={'job_id': 'different'}, binding_job_id='new-job')
+    runner.attach.assert_not_called()
+    runner.deliver_swap('row', [file], ['final.mp4'], 'done',
+                        saved_generation={'job_id': 'new-job'}, binding_job_id='new-job')
+    args = runner.put.call_args.args
+    assert args[1] == 'row'
+    assert args[2]['Replica任务ID'] == 'new-job'
+    assert args[2]['复刻状态'] == '已完成'
+    assert '原视频' not in args[2]
+    runner.attach.assert_called_once_with(file, 'final.mp4')
+
+
+def test_upload_404_recovers_only_a_verified_source_without_resubmitting(runner):
+    path = runner.dir / 'source.mp4'
+    path.write_bytes(b'video')
+    checkpoint = runner.dir / 'ck' / 'source.json'
+    fingerprint = hashlib.sha256(str(path).encode()).hexdigest()
+    pool.Checkpoint(checkpoint, 'offline').put('uploads', fingerprint, {
+        'stage': 'upload_unknown', 'request_id': 'a' * 32, 'dispatch_started_at': 100,
+        'identity': {'path': str(path), 'name': path.name, 'sha256': sha256_file(path), 'bytes': 5},
+    })
+    runner.cli.side_effect = pool.CommandFailure(('upload',), {'results': [{
+        'ok': False, 'code': 'result_unknown', 'http_status': 404,
+    }]}, runner.dir / 'diagnostic.json')
+    state = {'id': 'found', 'source_name': path.name, 'source_file': 'upload.mp4',
+             'created_at': 101, 'variant': 1}
+    runner.api.list_jobs.return_value = [state]
+    runner.api.job.return_value = state
+    runner.api.source_matches.return_value = True
+    assert runner.upload_swap_source(path, checkpoint) == 'found'
+    receipt = pool.Checkpoint(checkpoint, 'offline').get('uploads', fingerprint)
+    assert (receipt['ids'], receipt['receipt_confirmed']) == (['found'], False)
+    runner.cli.assert_called_once()
+    runner.api.source_matches.assert_called_once_with('found', 'upload.mp4', 5, sha256_file(path))
+
+
 def test_unknown_attachment_is_never_reuploaded(runner):
     file = delivery(runner); runner.attach.side_effect = TimeoutError('unconfirmed')
     with pytest.raises(TimeoutError): runner.deliver_swap('row', [file], ['out.mp4'], 'done')

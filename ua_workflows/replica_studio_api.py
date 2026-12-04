@@ -349,10 +349,13 @@ class ReplicaAPI:
                 elif body is not None:
                     kwargs['json'] = body
                 response = self.session.request(method, BASE_URL + path, **kwargs)
-            except requests.RequestException:
+            except requests.RequestException as error:
                 if retry and attempt < 2:
                     self.wait(2 * (attempt + 1))
                     continue
+                if method == 'POST' and path == '/api/jobs' and isinstance(error, requests.ConnectTimeout):
+                    raise ReplicaError('upload_connect_timeout', 'Replica connection timed out before the upload was sent',
+                                       request_not_applied=True) from None
                 raise ReplicaError('result_unknown' if write and not safe_retry else 'read_failed', 'Replica request could not be confirmed') from None
             if response.status_code in {401, 403, 429}:
                 raise self.response_error(response, write=write)

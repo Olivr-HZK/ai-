@@ -46,6 +46,7 @@ from ua_workflows.replica_audio import (  # noqa: E402
 from ua_workflows.replica_audio_local import AudioReviewRequired  # noqa: E402
 from ua_workflows.replica_pool_selective import run_selective_swap  # noqa: E402
 from ua_workflows.replica_pool_state import sha256_file  # noqa: E402
+from ua_workflows.replica_recovery import find_uploaded_source  # noqa: E402
 from ua_workflows.replica_role_selection import ROLE_SELECTION_FIELD, bind_reference_order  # noqa: E402
 from ua_workflows.replica_pool_scheduler import (  # noqa: E402
     PoolScheduler, BUSY, WAITING_FOR_CAST_INPUT, acquire, claimed_row, eligible, input_signature,
@@ -861,8 +862,45 @@ class Runner:
         if source.is_relative_to(cache / source_sha):
             self.swap_audit['audio_job_input'] = {'path': str(source), 'master_sha256': source_sha,
                                                   'sha256': sha256_file(source)}
-        result = self.cli('upload', str(source), '--yes', checkpoint=checkpoint)
+        try:
+            result = self.cli('upload', str(source), '--yes', checkpoint=checkpoint)
+        except CommandFailure as error:
+            report = error.payload if isinstance(error.payload, dict) else {}
+            entries = report.get('results') or []
+            if (len(entries) != 1 or entries[0].get('code') != 'result_unknown'
+                    or entries[0].get('http_status') != 404):
+                raise
+            recovered = self.reconcile_swap_upload(source, checkpoint)
+            if not recovered:
+                raise
+            return recovered
         return result['results'][0]['ids'][0]
+
+    def reconcile_swap_upload(self, source, checkpoint):
+        account = self.auth['account_id']
+        pending = Checkpoint(checkpoint, account)
+        key = hashlib.sha256(str(source).encode()).hexdigest()
+        prior = pending.get('uploads', key)
+        if not prior or prior.get('stage') not in {'upload_intent', 'upload_unknown'}:
+            return None
+        bound = {state.get('job_id') for path in (self.dir / 'jobs').glob('*.json')
+                 for state in (json.loads(path.read_text()),)}
+        for path in (self.dir / 'ck').glob('*.json'):
+            data = json.loads(path.read_text())
+            if data.get('account_id') != account:
+                continue
+            bound.update(data.get('video_swaps') or {})
+            bound.update(job for receipt in (data.get('uploads') or {}).values()
+                         for job in receipt.get('ids') or [])
+        result, proof = find_uploaded_source(self.api, prior, bound)
+        save_private(self.dir / 'upload-reconciliation' / f"{prior['request_id']}.json",
+                     {'at': time.time(), 'request_id': prior['request_id'], **proof})
+        if result:
+            self.check_claim()
+            pending.put('uploads', key, {**prior, 'stage': 'uploaded', 'ids': result['ids'],
+                                        'recovered_readonly': True, 'receipt_confirmed': False})
+            return result['ids'][0]
+        return None
 
     def prepare_swap_audio(self, source, source_sha, cache):
         whisper, demucs = (ENV.get(key) for key in ('REPLICA_POOL_AUDIO_WHISPER', 'REPLICA_POOL_AUDIO_DEMUCS'))
@@ -1111,7 +1149,7 @@ class Runner:
                 (state.get('source_story') or {}).get('story_end_s') or segments[-1].get('end_s'),
                 (state.get('translation') or {}).get('source_language') or '')
 
-    def collect_swap(self, job, tag, post, cache, key, ports_sig):
+    def collect_swap(self, job, tag, post, cache, key, ports_sig, *, restore_prepared_audio=False):
         original = self.verified_segment(job, tag, '下载前核验')
         ticket, filename, story_end, src_lang = original
         url = media_url(f'/api/jobs/{job}/files/{quote(filename)}?download=1', job)
@@ -1153,13 +1191,13 @@ class Runner:
                     raise RuntimeError('swap_download_exhausted') from error
                 note = '平台已生成，成品下载暂时中断，正在按本行原票据重试下载。'
                 print('下载重试', self.active_record or tag, job, ticket, attempt + 1, flush=True)
-                if self.active_record and not attempt:
+                if self.active_record and not attempt and not restore_prepared_audio:
                     self.put(self.pool_table, self.active_record, {'执行说明': note})
                 time.sleep(delay)
             finally:
                 partial.unlink(missing_ok=True)
         self.swap_audit.update(stage='成品拼接', tag=tag, filename=filename)
-        if post and cache.get('audio_job_input') and not self.bgm_disabled:
+        if post and cache.get('audio_job_input') and (restore_prepared_audio or not self.bgm_disabled):
             with TemporaryDirectory(prefix=f'{tag}-audio-', dir=out.parent) as scratch:
                 mixed = self.restore_swap_music(out, story_end, cache['audio_job_input'], Path(scratch) / 'mixed.mp4')
                 extra = post(job, mixed, story_end, src_lang)
@@ -1662,7 +1700,7 @@ class Runner:
         self.put(self.pool_table, rid, {'复刻结果': self.attach(final, f'{name}.mp4'), '复刻状态': '已完成', '执行说明': note})
         print('  done', name, '->', final)
 
-    def deliver_swap(self, rid, files, names, note, *, existing=None, saved_generation=None):
+    def deliver_swap(self, rid, files, names, note, *, existing=None, saved_generation=None, binding_job_id=None):
         generation = dict(saved_generation or self.swap_audit)
         if self.active_record and self.active_record != rid:
             raise ClaimChanged('回填目标与领取记录不同，已停止写入')
@@ -1679,9 +1717,13 @@ class Runner:
                                              or text(row['fields'].get('需求状态')) != '已验收'):
                 raise ClaimChanged('生成期间飞书输入或审批已变化，保留原成品并交还调度器')
             return row['fields'] if row else {}
+        if binding_job_id and generation.get('job_id') != binding_job_id:
+            raise MultiPersonUnsupported('新任务与成品的生成回执不一致，停止回填')
+
         def matches(current, attachments):
             remote = current.get('复刻结果') or []
             return (current.get('复刻状态') == '已完成' and len(remote) == len(identity)
+                    and (not binding_job_id or text(current.get('Replica任务ID')) == binding_job_id)
                     and [a['file_token'] for a in remote] == [a['file_token'] for a in attachments]
                     and all(a.get('name') == item['name'] and a.get('size') == item['size']
                             for a, item in zip(remote, identity)))
@@ -1718,6 +1760,8 @@ class Runner:
             journal['attachments'].extend(attached)
             journal['phase'] = 'uploaded'; save_private(path, journal)
         fields = {'复刻结果': journal['attachments'], '复刻状态': '已完成', '执行说明': note}
+        if binding_job_id:
+            fields['Replica任务ID'] = binding_job_id
         if self.expected_signature:
             current_record()
         if self.swap_audit.get('filename'):

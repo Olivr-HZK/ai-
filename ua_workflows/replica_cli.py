@@ -141,7 +141,9 @@ def upload_many(factory, paths, checkpoint, *, on_result=None):
             try:
                 result = api.upload(path, record['request_id'])
             except ReplicaError as error:
-                safe_retry = error.request_not_applied and error.code in {'rate_limited', 'temporarily_rejected'}
+                connect_retry = error.code == 'upload_connect_timeout' and record['attempts'] == 1
+                safe_retry = error.request_not_applied and (
+                    connect_retry or error.code in {'rate_limited', 'temporarily_rejected'})
                 record.update(stage='upload_retry' if safe_retry else 'upload_unknown' if error.code == 'result_unknown' else 'upload_rejected', error=error.code,
                               http_status=error.status,
                               dispatch_finished_at=time.time())
@@ -153,6 +155,9 @@ def upload_many(factory, paths, checkpoint, *, on_result=None):
                 except OSError:
                     stopped = True
                     raise
+                if safe_retry and connect_retry:
+                    time.sleep(max(0, record['retry_at'] - time.time()))
+                    return upload_one(value)
                 if error.code == 'result_unknown':
                     stopped = True
                     result = api.upload_status(record['request_id'])

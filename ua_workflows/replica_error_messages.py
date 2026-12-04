@@ -51,6 +51,12 @@ def command_stage(args):
     return {'translate': 'translation', 'assemble': 'assembly'}.get(command, command)
 
 
+def is_audio_copyright_rejection(error):
+    message = error_text(error).lower()
+    return (('output audio' in message and 'copyright restrictions' in message)
+            or '输出音频可能涉及版权' in message or '音频版权' in message)
+
+
 class CommandFailure(RuntimeError):
     def __init__(self, args, payload, diagnostic_path):
         self.payload, self.stage = payload, command_stage(args)
@@ -91,6 +97,14 @@ def _explanation(error, *, stage=None, trusted=False, pool=False, validation=Fal
         outcome, pool_stage = 'manual', 'swap'
         cause = '平台当前任务或生成票据与本行原回执不一致'
         action = '已停止处理，请核对本行原票据及平台任务'
+    elif stage == 'upload' and has('result_unknown', 'upload_unknown', 'original upload cannot yet be confirmed'):
+        outcome, pool_stage = 'manual', 'upload'
+        cause = '原视频上传是否成功尚未确认，Replica 暂无可核验的回执或任务 ID'
+        action = '请核对原上传请求 ID 和平台任务，请勿重复提交'
+    elif has('upload_connect_timeout'):
+        outcome, pool_stage = 'manual', 'upload'
+        cause = '连接 Replica 时超时，原视频尚未上传'
+        action = '请先检查 Mini 到 Replica 的连接，再沿原请求处理'
     elif has('result_unknown', 'upload_unknown', 'logo_unknown', 'write_unknown',
            'attachment_unknown', 'portrait_unknown', 'image_unknown', '回执未知',
            '回执待核对', '回执不匹配', '回执与当前任务不一致', '未知回执',
@@ -115,7 +129,7 @@ def _explanation(error, *, stage=None, trusted=False, pool=False, validation=Fal
         outcome, pool_stage = 'manual', 'swap'
         cause = '同一原视频的共享任务已报错，平台失败记录与本行的生成回执不匹配'
         action = '请核对共享任务，确认可用后选择「继续执行」按本行当前参考图处理'
-    elif has('copyright restrictions', '输出音频可能涉及版权', '音频版权'):
+    elif has('copyright restrictions') or is_audio_copyright_rejection(error):
         outcome, pool_stage = 'failed', 'swap'
         cause = '平台以“输出音频可能涉及版权限制”为由拒绝生成'
         action = '请核对相关音频，必要时调整素材后再决定是否重试'

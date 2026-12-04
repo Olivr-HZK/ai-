@@ -64,6 +64,29 @@ class RetryHTTPTests(unittest.TestCase):
         self.assertEqual(len(self.calls('POST', '/api/jobs')), 1)
         self.assertFalse(self.upload_record().get('request_not_applied'))
 
+    def test_source_connection_timeout_retries_once_with_same_id(self):
+        original_send = self.server.send
+        requests_sent = []
+
+        def fail_first_connect(request, **kwargs):
+            if request.method == 'POST' and request.url.endswith('/api/jobs'):
+                requests_sent.append(request.headers['X-Replica-Upload-Id'])
+                if len(requests_sent) == 1:
+                    raise requests.ConnectTimeout('connection timed out before upload')
+            return original_send(request, **kwargs)
+
+        self.server.send = fail_first_connect
+        now = [1000]
+        def advance(seconds):
+            now[0] += seconds
+        with patch('ua_workflows.replica_cli.time.time', side_effect=lambda: now[0]):
+            with patch('ua_workflows.replica_cli.time.sleep', side_effect=advance):
+                self.assertEqual(self.command('upload', str(self.source), '--yes')['accepted'], 1)
+        record = self.upload_record()
+        self.assertEqual(requests_sent, [record['request_id']] * 2)
+        self.assertEqual(record['stage'], 'uploaded')
+        self.assertEqual(record['attempts'], 2)
+
     def test_rate_limited_upload_retries_original_id_after_restart(self):
         self.server.overrides['POST', '/api/jobs'] = (429, {}, {'Retry-After': '90'})
         first = self.command('upload', str(self.source), '--yes')
