@@ -765,6 +765,11 @@ def test_bgm_replacement_aligns_small_platform_frame_drift(runner):
     assert corrected != source
     assert all(recovery._timing(recovery._one(streams, kind))[0] == pytest.approx(1, abs=0.025)
                for kind in ('video', 'audio'))
+    audio_hashes = [subprocess.check_output(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(path),
+                                            '-map', '0:a:0', '-c:a', 'copy', '-f', 'hash', '-'],
+                                           env=pool.ENV)
+                    for path in (source, corrected)]
+    assert audio_hashes[0] == audio_hashes[1]
     with pytest.raises(ValueError, match='超过四帧'):
         recovery.align_story_for_music(source, 1.25, runner.dir / 'reject.mp4')
 

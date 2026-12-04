@@ -98,11 +98,17 @@ def align_story_for_music(story, story_end, output):
         return story
     frames = round(story_end * rate)
     pad = max(0, story_end - video_duration) + float(1 / rate)
+    target_duration = float(frames / rate)
+    # Keep the original voice packets when only the picture needs aligning.
+    if abs(audio_duration - target_duration) <= 0.045 and abs(audio_start) <= 0.01:
+        audio_options = ['-c:a', 'copy']
+    else:
+        audio_options = ['-af', f'aresample=48000,apad,atrim=duration={story_end:.9f},asetpts=PTS-STARTPTS',
+                         '-c:a', 'aac', '-b:a', '192k']
     subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-i', str(story),
                     '-map', '0:v:0', '-map', '0:a:0',
                     '-vf', f'fps={rate},tpad=stop_mode=clone:stop_duration={pad:.9f},trim=end_frame={frames},setpts=PTS-STARTPTS',
-                    '-af', f'aresample=48000,apad,atrim=duration={story_end:.9f},asetpts=PTS-STARTPTS',
-                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
+                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', *audio_options,
                     str(output)], check=True, env=ENV)
     return output
 
