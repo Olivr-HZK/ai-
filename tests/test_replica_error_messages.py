@@ -55,6 +55,13 @@ def test_unknown_receipt_never_recommends_resubmission_even_with_provider_error(
     assert '继续执行' not in result and '再重试' not in result
 
 
+def test_upload_receipt_404_names_the_lookup_stage():
+    result = describe_error({'code': 'result_unknown', 'message': 'Replica source upload receipt not found (HTTP 404)'},
+                            stage='upload')
+    assert '查询原上传回执返回 404' in result
+    assert '上传是否成功尚未确认' in result
+
+
 def test_validation_preserves_positions_and_genders():
     result = describe_error('第1张应该是女，第5张应该是男', stage='validation', trusted=True)
     assert '第1张应该是女，第5张应该是男' in result

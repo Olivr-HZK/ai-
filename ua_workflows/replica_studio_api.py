@@ -109,12 +109,26 @@ def validate_workflow_body(method, path, body):
 
 
 class ReplicaError(RuntimeError):
-    def __init__(self, code, message, status=None, *, retry_after=None, request_not_applied=False, retryable=False):
+    def __init__(self, code, message, status=None, *, retry_after=None, request_not_applied=False,
+                 retryable=False, transport_error=None):
         super().__init__(message)
         self.code, self.status = code, status
         self.retry_after = retry_after
         self.request_not_applied = request_not_applied
         self.retryable = retryable
+        self.transport_error = transport_error
+
+
+def transport_error_types(error):
+    """Keep exception classes without copying network addresses or credentials."""
+    names = [type(error).__name__]
+    for _ in range(3):
+        inner = error.__cause__ or next((arg for arg in error.args if isinstance(arg, BaseException)), None)
+        if inner is None or inner is error:
+            break
+        names.append(type(inner).__name__)
+        error = inner
+    return ' / '.join(names)
 
 
 def retry_after_seconds(value, *, now=None):
@@ -326,6 +340,8 @@ class ReplicaAPI:
         if safe_retry and method != 'GET' and path != '/api/jobs/download/files':
             raise ReplicaError('unsupported_action', 'Generation and route changes must not be automatically retried')
         write = method != 'GET'
+        source_upload = method == 'POST' and path == '/api/jobs'
+        source_receipt = method == 'GET' and path.startswith('/api/source-uploads/')
         request_headers = {'Accept': 'application/json', **(headers or {})}
         if not self.device_auth:
             request_headers['Origin'] = BASE_URL
@@ -343,7 +359,8 @@ class ReplicaAPI:
         retry = method == 'GET' or safe_retry
         for attempt in range(3 if retry else 1):
             try:
-                kwargs = {'headers': request_headers, 'timeout': (20, 180), 'allow_redirects': False}
+                kwargs = {'headers': request_headers, 'timeout': (45 if source_upload else 20, 180),
+                          'allow_redirects': False}
                 if files is not None:
                     kwargs.update(data=body, files=files)
                 elif body is not None:
@@ -353,10 +370,12 @@ class ReplicaAPI:
                 if retry and attempt < 2:
                     self.wait(2 * (attempt + 1))
                     continue
-                if method == 'POST' and path == '/api/jobs' and isinstance(error, requests.ConnectTimeout):
+                transport_error = transport_error_types(error) if source_upload or source_receipt else None
+                if source_upload and isinstance(error, requests.ConnectTimeout):
                     raise ReplicaError('upload_connect_timeout', 'Replica connection timed out before the upload was sent',
-                                       request_not_applied=True) from None
-                raise ReplicaError('result_unknown' if write and not safe_retry else 'read_failed', 'Replica request could not be confirmed') from None
+                                       request_not_applied=True, transport_error=transport_error) from None
+                raise ReplicaError('result_unknown' if write and not safe_retry else 'read_failed',
+                                   'Replica request could not be confirmed', transport_error=transport_error) from None
             if response.status_code in {401, 403, 429}:
                 raise self.response_error(response, write=write)
             if response.status_code == 503 and write and not retry:
@@ -478,9 +497,11 @@ class ReplicaAPI:
         try:
             result = self.request('GET', '/api/source-uploads/' + upload_id)
         except ReplicaError as error:
-            if error.status == 404 or error.status == 503 or error.code == 'read_failed':
+            if error.status == 404:
+                raise ReplicaError('result_unknown', 'Replica source upload receipt not found (HTTP 404)', 404) from None
+            if error.status == 503 or error.code == 'read_failed':
                 raise ReplicaError('result_unknown', 'Original upload cannot yet be confirmed; no repeated upload', error.status,
-                                   retry_after=error.retry_after) from None
+                                   retry_after=error.retry_after, transport_error=error.transport_error) from None
             raise
         return self.validate_upload(result, upload_id)
 

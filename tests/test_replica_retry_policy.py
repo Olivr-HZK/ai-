@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import requests
+from urllib3.exceptions import ProtocolError
 
 import test_replica_device_workflow_contract as contract
 import test_replica_pipeline as pipeline
@@ -67,10 +68,12 @@ class RetryHTTPTests(unittest.TestCase):
     def test_source_connection_timeout_retries_once_with_same_id(self):
         original_send = self.server.send
         requests_sent = []
+        upload_timeouts = []
 
         def fail_first_connect(request, **kwargs):
             if request.method == 'POST' and request.url.endswith('/api/jobs'):
                 requests_sent.append(request.headers['X-Replica-Upload-Id'])
+                upload_timeouts.append(kwargs['timeout'])
                 if len(requests_sent) == 1:
                     raise requests.ConnectTimeout('connection timed out before upload')
             return original_send(request, **kwargs)
@@ -84,8 +87,58 @@ class RetryHTTPTests(unittest.TestCase):
                 self.assertEqual(self.command('upload', str(self.source), '--yes')['accepted'], 1)
         record = self.upload_record()
         self.assertEqual(requests_sent, [record['request_id']] * 2)
+        self.assertEqual(upload_timeouts, [(45, 180)] * 2)
         self.assertEqual(record['stage'], 'uploaded')
         self.assertEqual(record['attempts'], 2)
+        self.assertEqual(record['rejected_attempts'][0]['transport_error'], 'ConnectTimeout')
+
+    def test_source_read_timeout_and_receipt_404_are_persisted_separately(self):
+        upload_id = 'b' * 32
+        self.server.overrides['POST', '/api/jobs'] = requests.ReadTimeout('internal network details')
+        self.server.overrides['GET', '/api/source-uploads/' + upload_id] = (404, {})
+        with patch('ua_workflows.replica_cli.secrets.token_hex', return_value=upload_id):
+            first = self.command('upload', str(self.source), '--yes')
+            self.command('upload', str(self.source), '--yes')
+        failure = first['results'][0]
+        self.assertEqual(failure['code'], 'result_unknown')
+        self.assertEqual(failure['http_status'], 404)
+        self.assertIn('receipt not found', failure['message'])
+        record = self.upload_record()
+        self.assertEqual(record['stage'], 'upload_unknown')
+        self.assertEqual(record['transport_error'], 'ReadTimeout')
+        self.assertIsNone(record['http_status'])
+        self.assertEqual(record['receipt_lookup']['http_status'], 404)
+        self.assertEqual(len(self.calls('POST', '/api/jobs')), 1)
+
+    def test_source_transport_diagnostic_keeps_wrapped_exception_types(self):
+        upload_id = 'c' * 32
+        error = requests.ConnectionError(ProtocolError('private route', TimeoutError('private socket')))
+        self.server.overrides['POST', '/api/jobs'] = error
+        self.server.overrides['GET', '/api/source-uploads/' + upload_id] = (404, {})
+        with patch('ua_workflows.replica_cli.secrets.token_hex', return_value=upload_id):
+            self.command('upload', str(self.source), '--yes')
+        record = self.upload_record()
+        self.assertEqual(record['transport_error'], 'ConnectionError / ProtocolError / TimeoutError')
+        self.assertNotIn('private route', json.dumps(record))
+        self.assertNotIn('private socket', json.dumps(record))
+        self.assertEqual(len(self.calls('POST', '/api/jobs')), 1)
+
+    def test_late_source_receipt_preserves_upload_finish_time(self):
+        upload_id = 'd' * 32
+        self.server.overrides['POST', '/api/jobs'] = requests.ReadTimeout('upload response stalled')
+        receipt = ('GET', '/api/source-uploads/' + upload_id)
+        self.server.overrides[receipt] = (404, {})
+        with patch('ua_workflows.replica_cli.secrets.token_hex', return_value=upload_id):
+            with patch('ua_workflows.replica_cli.time.time', return_value=1000):
+                self.command('upload', str(self.source), '--yes')
+        self.server.overrides[receipt] = (200, {'request_id': upload_id, 'ids': ['existing']})
+        with patch('ua_workflows.replica_cli.time.time', return_value=1200):
+            self.assertEqual(self.command('upload', str(self.source), '--yes')['accepted'], 1)
+        record = self.upload_record()
+        self.assertEqual(record['dispatch_finished_at'], 1000)
+        self.assertEqual(record['receipt_lookup'], {'at': 1200, 'code': 'confirmed'})
+        self.assertEqual(record['confirmed_at'], 1200)
+        self.assertEqual(len(self.calls('POST', '/api/jobs')), 1)
 
     def test_rate_limited_upload_retries_original_id_after_restart(self):
         self.server.overrides['POST', '/api/jobs'] = (429, {}, {'Retry-After': '90'})

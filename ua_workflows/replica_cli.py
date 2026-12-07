@@ -67,6 +67,8 @@ def error_result(error):
             value['request_not_applied'] = True
         if error.retryable:
             value['retryable'] = True
+        if error.transport_error:
+            value['transport_error'] = error.transport_error
         return value
     if isinstance(error, requests.RequestException):
         return {'ok': False, 'code': 'read_failed', 'message': 'Media transport interrupted'}
@@ -86,6 +88,18 @@ def upload_many(factory, paths, checkpoint, *, on_result=None):
     before its upload, rather than downloading the entire selection first.
     """
     results, seen, stopped, api = [], set(), False, None
+
+    def check_receipt(key, record):
+        try:
+            result = api.upload_status(record['request_id'])
+        except ReplicaError as error:
+            record['receipt_lookup'] = {'at': time.time(), 'http_status': error.status, 'code': error.code}
+            if error.transport_error:
+                record['receipt_lookup']['transport_error'] = error.transport_error
+            checkpoint.put('uploads', key, record)
+            raise
+        record['receipt_lookup'] = {'at': time.time(), 'code': 'confirmed'}
+        return result
 
     def upload_one(value):
         nonlocal stopped, api
@@ -121,18 +135,22 @@ def upload_many(factory, paths, checkpoint, *, on_result=None):
                     'retry_after': old['retry_at'] - time.time(), 'request_not_applied': True}
         if old and old.get('stage') != 'upload_not_submitted' and not retryable:
             # A previous intent always uses a read-only reconciliation; no second POST is sent.
-            result = api.upload_status(old['request_id'])
             record = old
+            result = check_receipt(key, record)
         else:
             record = old or {'identity': identity, 'request_id': secrets.token_hex(16)}
             if retryable:
                 record.setdefault('rejected_attempts', []).append({k: record.get(k) for k in
-                    ('dispatch_started_at', 'dispatch_finished_at', 'error', 'http_status', 'request_not_applied')})
+                    ('dispatch_started_at', 'dispatch_finished_at', 'error', 'http_status', 'request_not_applied',
+                     'transport_error')})
             record.update(stage='upload_intent', dispatch_started_at=time.time(),
                           attempts=record.get('attempts', 0) + 1)
             # Old rejection proof cannot authorize replay of this new dispatch.
             record.pop('request_not_applied', None)
             record.pop('retry_at', None)
+            record.pop('transport_error', None)
+            record.pop('receipt_lookup', None)
+            record.pop('dispatch_finished_at', None)
             try:
                 checkpoint.put('uploads', key, record)
             except OSError:
@@ -147,6 +165,8 @@ def upload_many(factory, paths, checkpoint, *, on_result=None):
                 record.update(stage='upload_retry' if safe_retry else 'upload_unknown' if error.code == 'result_unknown' else 'upload_rejected', error=error.code,
                               http_status=error.status,
                               dispatch_finished_at=time.time())
+                if error.transport_error:
+                    record['transport_error'] = error.transport_error
                 if safe_retry:
                     from ua_workflows.replica_recovery import retry_delay
                     record.update(request_not_applied=True, retry_at=time.time() + retry_delay(record['attempts'], error.retry_after))
@@ -160,12 +180,14 @@ def upload_many(factory, paths, checkpoint, *, on_result=None):
                     return upload_one(value)
                 if error.code == 'result_unknown':
                     stopped = True
-                    result = api.upload_status(record['request_id'])
+                    result = check_receipt(key, record)
                 else:
                     if error.code in {'authentication_required', 'account_changed', 'permission_denied', 'rate_limited', 'temporarily_rejected'}:
                         stopped = True
                     raise
-        record.update(stage='uploaded', ids=result['ids'], dispatch_finished_at=time.time())
+        confirmed_at = time.time()
+        record.update(stage='uploaded', ids=result['ids'], confirmed_at=confirmed_at)
+        record.setdefault('dispatch_finished_at', confirmed_at)
         try:
             checkpoint.put('uploads', key, record)
         except OSError:

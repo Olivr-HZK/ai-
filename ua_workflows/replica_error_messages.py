@@ -99,7 +99,10 @@ def _explanation(error, *, stage=None, trusted=False, pool=False, validation=Fal
         action = '已停止处理，请核对本行原票据及平台任务'
     elif stage == 'upload' and has('result_unknown', 'upload_unknown', 'original upload cannot yet be confirmed'):
         outcome, pool_stage = 'manual', 'upload'
-        cause = '原视频上传是否成功尚未确认，Replica 暂无可核验的回执或任务 ID'
+        if has('source upload receipt not found'):
+            cause = '原视频上传是否成功尚未确认，Replica 查询原上传回执返回 404'
+        else:
+            cause = '原视频上传是否成功尚未确认，Replica 暂无可核验的回执或任务 ID'
         action = '请核对原上传请求 ID 和平台任务，请勿重复提交'
     elif has('upload_connect_timeout'):
         outcome, pool_stage = 'manual', 'upload'
