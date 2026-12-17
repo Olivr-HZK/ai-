@@ -106,7 +106,7 @@ def download_segments(api, job_id, segments, directory, check_claim):
 
 def run_selective_swap(api, auth, checkpoint, source_checkpoint, *, selected, source, references,
                        prepare_audio, review, prepare_references, deliver_media, check_claim,
-                       languages, adoption=None, all_swap_api=None):
+                       languages, adoption=None, all_swap_api=None, recovery_job=None):
     """Return the final receipt, or let the review callback pause before submission."""
     directory = checkpoint.path.parent / checkpoint.path.stem
     directory.mkdir(parents=True, exist_ok=True)
@@ -119,6 +119,8 @@ def run_selective_swap(api, auth, checkpoint, source_checkpoint, *, selected, so
                                 {sid: sha256_file(path) for sid, path in references_by_role.items()})
 
     uploaded_source = source_checkpoint.get('selective', 'source')
+    if not uploaded_source and recovery_job:
+        raise ValueError('守护续接缺少已确认的原视频上传回执。')
     if not uploaded_source:
         prepared = prepare_audio(source, source_sha)
         isolated = source_checkpoint.path.parent / source_checkpoint.path.stem / ('pool-' + source_checkpoint.path.stem + source.suffix)
@@ -131,10 +133,19 @@ def run_selective_swap(api, auth, checkpoint, source_checkpoint, *, selected, so
     if uploaded_source['master_sha256'] != source_sha or sha256_file(uploaded) != uploaded_source['sha256']:
         raise ValueError('指定换人的原视频与隔离上传回执不一致。')
     check_claim()
-    result = upload_many(lambda: api, [str(uploaded)], source_checkpoint)['results'][0]
-    if not result.get('ok') or len(result.get('ids') or []) != 1:
-        raise ReplicaError(result.get('code') or 'result_unknown', '指定换人的原视频上传回执尚未确认。')
-    job_id = result['ids'][0]
+    if recovery_job:
+        uploads = [item for item in source_checkpoint.data.get('uploads', {}).values()
+                   if item.get('stage') == 'uploaded' and item.get('ids') == [recovery_job]
+                   and (item.get('identity') or {}).get('sha256') == uploaded_source['sha256']]
+        prior = checkpoint.get('video_swaps', recovery_job) or {}
+        if len(uploads) != 1 or prior.get('stage') != 'confirmed':
+            raise ValueError('守护续接缺少已确认的上传或换人回执。')
+        job_id = recovery_job
+    else:
+        result = upload_many(lambda: api, [str(uploaded)], source_checkpoint)['results'][0]
+        if not result.get('ok') or len(result.get('ids') or []) != 1:
+            raise ReplicaError(result.get('code') or 'result_unknown', '指定换人的原视频上传回执尚未确认。')
+        job_id = result['ids'][0]
     job = wait_for_job(api, job_id, check_claim, lambda job: (job.get('step_states') or {}).get('analysis') == 'done',
                        '原任务正在分析，稍后可沿当前回执继续。', 1500)
     roles = [item['source_id'] for item in job.get('cast_members') or []]

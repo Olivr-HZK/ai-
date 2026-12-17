@@ -369,8 +369,13 @@ def send(base, config, client):
         payload_path = base/'report/payload.json'
         if receipt_path.exists():
             receipt = load(receipt_path)
-            require(receipt['chat_id'] == destination['chat_id'], 'Existing report destination changed')
             require(receipt.get('message_id'), 'Unknown send intent cannot be replayed')
+            if receipt['chat_id'] != destination['chat_id']:
+                snapshot_path = base/'config-snapshot.json'
+                snapshot = load(snapshot_path) if snapshot_path.is_file() else {}
+                saved_setting = snapshot.get('daily_workflow', {}).get('completion_broadcast', {})
+                saved_destination = snapshot.get(saved_setting.get('destination'), {})
+                require(receipt['chat_id'] == saved_destination.get('chat_id'), 'Existing report destination does not match the batch configuration')
             payload = load(payload_path)
             require(digest(payload['card']) == receipt['card_sha256'], 'Sent report payload changed')
             if receipt.get('status') == 'recorded_by_external_api_ack':

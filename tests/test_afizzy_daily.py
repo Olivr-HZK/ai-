@@ -115,6 +115,9 @@ def test_real_pre_review_and_template_selection_share_frozen_product_mapping(tmp
                               '--media-index',str(index),'--embedding-cache',str(cache)]) == 0
     queue = daily.load(run / 'pre-review/plan.json')['review_queue']
     assert len(queue) == 2 and {r['group'] for r in queue} == {'product|Frozen product'}
+    for row in queue:
+        assert row['joint_review']['content_safety']['status'] == 'pending'
+        assert 'minor_related' in row['joint_review']['content_safety']['required_checks']
     # Different covers survive CLIP. A separately confirmed shared script still
     # yields one template representative through the same frozen batch identity.
     reviewed = [dict(r, template_key='visually-confirmed-script', estimate_number=r['value']) for r in queue]

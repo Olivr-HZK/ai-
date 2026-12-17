@@ -209,3 +209,38 @@ def test_verified_product_crossday_and_identity_conflict():
                row('u2', app='Unknown', app_id='unregistered', os='iOS')]
     result = plan('2026-10-25', unknown, {r['id']:vector(0) for r in unknown}, product_mapping=mapping)
     assert len(result['review_queue']) == 2
+
+def test_meme_cover_review_restores_both_dedupe_stages_with_source_evidence(tmp_path):
+    from ua_workflows import social_chat_meme_style as meme
+    from ua_workflows.social_chat_content_policy import policy_for
+    index, cache, r = fixture_index(tmp_path)
+    records = [r, {**r, 'id': 'lower', 'value': 10}, {**r, 'id': 'history', 'day': '2026-10-24'},
+               {**r, 'id': 'explicit-relaunch', 'relaunch': {'value': True}}]
+    index.write_text(json.dumps(records))
+    output = tmp_path / 'plan.json'
+    kwargs = {'content_review_policy': policy_for(meme.CONTENT_VERSION)}
+    prepare_queue('2026-10-25', index, cache, output, **kwargs)
+    pending = json.loads(output.read_text())
+    assert pending['meme_cover_review']['status'] == 'pending'
+    assert pending['review_queue'] == []
+    assert {x['cover_decision']['status'] for x in pending['meme_cover_review_queue']} == {'intraday_removed', 'crossday_removed'}
+    proof = tmp_path / 'meme.json'
+    records = [{'id': k, 'status': status, 'source_sha256s': [r['sources'][0]['sha256']], 'reason': '实看多行竞品与压物画面对比'}
+               for k, status in [('one', 'match'), ('lower', 'uncertain')]]
+    proof.write_text(json.dumps({'items': records[:1]}))
+    with pytest.raises(ValueError, match='every'):
+        prepare_queue('2026-10-25', index, cache, output, meme_cover_review=proof, **kwargs)
+    proof.write_text(json.dumps({'items': records}))
+    prepare_queue('2026-10-25', index, cache, output, meme_cover_review=proof, **kwargs)
+    complete = json.loads(output.read_text())
+    assert complete['meme_cover_review']['status'] == 'reviewed'
+    assert complete['counts'] == {'review_pending': 2}
+    assert complete['plugin_relaunch_excluded_ids'] == ['explicit-relaunch']
+    assert {x['id'] for x in complete['review_queue']} == {'one', 'lower'}
+    assert {x['joint_review']['status'] for x in complete['review_queue']} == {'pending'}
+    assert complete['decisions']['one']['previous_cover_decision']['status'] == 'crossday_removed'
+    assert complete['decisions']['lower']['previous_cover_decision']['status'] == 'intraday_removed'
+    records[1]['source_sha256s'] = ['0' * 64]
+    proof.write_text(json.dumps({'items': records}))
+    with pytest.raises(ValueError, match='SHA256'):
+        prepare_queue('2026-10-25', index, cache, output, meme_cover_review=proof, **kwargs)

@@ -94,6 +94,8 @@ class MainFixedLogoMixin:
                          fixed_logo_cta={'id': result['cta_id'], 'language': result['language']},
                          visual_review_flagged=result['visual_review_flagged'],
                          visual_review_message=result['visual_review_message'])
+            if 'logo_usage_risk' in result:
+                value['logo_usage_risk'] = result['logo_usage_risk']
             for key in ('error', 'error_code', 'download_check_after', 'fixed_logo_attempts'):
                 value.pop(key, None)
             self.state.put(rid, value)

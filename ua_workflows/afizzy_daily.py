@@ -10,6 +10,7 @@ from pathlib import Path
 import shlex
 import subprocess
 
+from . import social_chat_meme_style as meme
 from .guangdada_headless_ui import AVAILABLE_PRESETS, preset_scope_suffix, selected_presets
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,13 +96,18 @@ def task_text(target, run_dir, scope):
    prepare只登记原包及scope，不表示媒体或内容审核通过。逐卡核对原报告、元数据与媒体对应；失败单列，重投只认明确标签。外链无法解析无需追补；CDN404与外链失败分开记录。
 3. 全部已下载非重投视频/图片先检查原文件显示尺寸及SHA256，计入图片EXIF和视频旋转/SAR；横屏排除、尺寸未知暂缓。只对通过项做已核实同产品双端合并CLIP0.9日内去重、前7自然日去重；缺历史和身份留账。生成标准化media-index.json后使用pre-review入口，沿用scope固定的尺寸规则；完整视频解码、六帧及内容审核只处理后续合格队列。
 4. 对固定剩余队列按产品实际查看一套六帧/全部原图，同时审核男性有意义展示、女频恋爱/陪伴关联、无真人主持式推广口播、风格与广告模板。存疑不纳入。
+   新批按 scope 中的内容与风格版本执行。固定 {meme.CONTENT_VERSION} 时先完成色情meme封面复核，并按本任务末尾的格式准入规则确认。
    对照{previous}同产品双端完整已确认模板库。新scope固定飞书备用来源时，按content-review.md补取缺失原件或查找前日表内候选。确认同模板剔除当天项，覆盖不全且无同模板匹配仍待核。不能用CLIP或旧试算冒充模板/内容审核。
-5. 合格同模板组仅留最高展示估值者，全部合格项排序，不截前100/前10%。依据实际主要画面文案及完整音轨识别给每项一个主语言，保留证据。
-6. 审核覆盖及语言证据完成后，按唯一键上传原附件到既有竞品素材字段，核对字段/token/名称/精确大小，保护历史/手动记录。没有审核结果不写表；脚本不会替代这一步认证。
+5. 合格同模板组仅留最高展示估值者，全部合格项排序，不截前100/前10%。依据实际主要画面文案及完整音轨识别给每项一个主语言，保留证据。新批按 scope 的 usage-risk-label-v2 记录使用风险，确认动态水印直接标高，风险等级与待核状态不影响入选。
+6. 按 headless-daily.md 执行原件证据预检及使用风险字段核验。没有审核结果不写表。按唯一键上传原附件，同一次入表写入代码计算的「使用风险」。独立读回核对字段（包括风险）、附件 token、名称和精确大小，保护历史与手动记录。
 7. 原素材独立核验入表后结束本次流程，保存本批record_ids、源SHA256和视频/图片待复刻清单，状态记awaiting_manual_trigger；不自动上传Replica或调用图片生成。
    用户明确指定批次、日期或记录并说开始复刻后，再单独启动：视频按replica-studio-cli.md使用现有CLI智能Logo流程，图片按image-replication.md使用内置image_gen；Playable暂不处理，翻译需明确语言需求。
    手动启动时视频prepare须限定已核验回执中的record_ids和expected_count；随后自动排队、查询、下载核验及回填同一记录，不为每条重复询问。未知付费动作只读核对、不重发，保留原附件。
 8. 报告实际采集/失败、重投、去重、审核、入选、入表数量、待手动触发复刻数量及结果包/飞书链接。分别记录阶段完成，不发群、不建定时，不把待触发、排队或已有ZIP当复刻成功。
+
+## 色情meme｜适用于新 scope 的 {meme.CONTENT_VERSION}
+{meme.COVER_GUIDE}
+{meme.REVIEW_GUIDE}
 '''
 
 def parser():
@@ -119,6 +125,7 @@ def parser():
     p.add_argument('--media-index', type=Path)
     p.add_argument('--embedding-cache', type=Path)
     p.add_argument('--history-vector-pack', type=Path)
+    p.add_argument('--meme-cover-review', type=Path)
     return p
 
 def main(argv=None):
@@ -174,9 +181,15 @@ def main(argv=None):
     result = prepare_queue(a.date, a.media_index, a.embedding_cache, run_dir / 'pre-review/plan.json',
                            scope['processing_policy'], a.history_vector_pack,
                            orientation_policy=scope.get('media_orientation_policy'),
-                           product_mapping=scope.get('cross_platform_product_mapping'))
-    print(json.dumps({'status': result['status'], 'review_queue': result['counts'].get('review_pending', 0),
-                      'review_certified': result['review_certified']}, ensure_ascii=False)); return 0
+                           product_mapping=scope.get('cross_platform_product_mapping'),
+                           content_safety_policy=scope.get('content_safety_policy'),
+                           content_review_policy=scope.get('content_review_policy'),
+                           meme_cover_review=a.meme_cover_review)
+    receipt = {'status': result['status'], 'review_queue': result['counts'].get('review_pending', 0),
+               'review_certified': result['review_certified']}
+    if 'meme_cover_review' in result:
+        receipt['meme_cover_review'] = result['meme_cover_review']
+    print(json.dumps(receipt, ensure_ascii=False)); return 0
 
 if __name__ == '__main__':
     try:

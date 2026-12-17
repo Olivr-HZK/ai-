@@ -2,7 +2,7 @@ import copy
 
 import pytest
 
-from ua_workflows import social_chat_browser_daily as daily
+from ua_workflows import social_chat_browser_daily as daily, social_chat_meme_style as meme
 from ua_workflows import social_chat_mixed_delivery as delivery
 from ua_workflows.social_chat_style_tags import (
     LEGACY_STYLE_VERSION, STYLE_VERSION, style_policy, validate_style,
@@ -53,7 +53,7 @@ def test_prepare_pins_style_requirement_without_changing_old_scope(tmp_path):
     assert (historical / 'scope.json').read_bytes() == before
     new = tmp_path / 'new'
     daily.prepare('2026-10-23', new, cfg)
-    assert daily.load(new / 'scope.json')['style_tagging'] == style_policy()
+    assert daily.load(new / 'scope.json')['style_tagging'] == style_policy(meme.STYLE_VERSION)
     assert 'style_tags' in (new / 'browser-task.txt').read_text()
 
 
