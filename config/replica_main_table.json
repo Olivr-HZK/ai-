@@ -9,6 +9,7 @@
   "allowed_actions": ["替换logo", "替换语言"],
   "translation_requires_logo": true,
   "auth_mode": "browser",
+  "video_logo_policy": "fixed-logo-source-cta-v1",
   "source_field": "竞品素材（图片/视频/Playable）去除男频",
   "target_field": "复刻附件",
   "fields": {
@@ -21,7 +22,8 @@
     "复刻执行进度": "fldS6GMM7L",
     "复刻执行说明": "fld9i9LTnx",
     "复刻执行标识": "fldjc3Mhjr",
-    "复刻任务ID": "fldJs0Fxpd"
+    "复刻任务ID": "fldJs0Fxpd",
+    "换logo风险": "fldRfyzwnW"
   },
   "expected_account": "6dbb32bb8cc64b1d8babbda71a2ae813",
   "execution_host": "local_macbook",

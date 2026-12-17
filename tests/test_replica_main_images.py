@@ -102,7 +102,7 @@ class Lab:
             params = json.loads(Path(args[args.index('--params-file')+1]).read_text())
             assert args[args.index('--workflow')+1] == WORKFLOW
             assert params['generation_config']['image'] == {
-                'provider':PROVIDER, 'model':MODEL, 'size':'__original_image__'}
+                'provider':'apimart', 'model':MODEL}
             assert params['task_config'] == {'execution_count':1}
             assert len(params['input_data']['images']) == 2
             task = {'id':str(uuid.uuid4()), 'workflow_id':WORKFLOW, 'status':'pending', 'params':params}

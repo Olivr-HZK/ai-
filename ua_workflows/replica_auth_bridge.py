@@ -29,7 +29,10 @@ from ua_workflows.replica_studio_api import BASE_URL, allowed, media_url, valida
 
 RUNTIME = DATA_DIR / 'replica-cli'
 CHUNK_SIZE = 8 * 1024 * 1024
-SOCKET = Path('/tmp') / f'replica-cli-{os.getuid()}-{hashlib.sha256(str(PROJECT_ROOT).encode()).hexdigest()[:10]}.sock'
+BRIDGE_OWNER = Path(os.environ.get('UA_REPLICA_BRIDGE_OWNER_ROOT', str(PROJECT_ROOT))).resolve()
+if (BRIDGE_OWNER / 'data' / 'replica-cli').resolve() != RUNTIME.resolve():
+    raise ValueError('Replica browser bridge owner must use the same persistent session directory')
+SOCKET = Path('/tmp') / f'replica-cli-{os.getuid()}-{hashlib.sha256(str(BRIDGE_OWNER).encode()).hexdigest()[:10]}.sock'
 SAFE_HEADERS = {'accept', 'content-type', 'origin', 'range', 'x-replica-csrf', 'x-replica-account',
                 'x-replica-upload-id'}
 

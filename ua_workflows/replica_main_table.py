@@ -33,6 +33,7 @@ EXECUTION, JOB = '复刻执行标识', '复刻任务ID'
 USAGE_RISK = '换logo风险'
 SOURCE, RESULT = '竞品素材（图片/视频/Playable）去除男频', '复刻附件'
 ACTIONS = ['替换logo', '替换语言']
+WEEKLY_TABLE = 'tblXooXCcXYgXfPj'
 
 
 def request_action(value):
@@ -44,7 +45,7 @@ def request_action(value):
 
 def config(path=CONFIG):
     v = daily.load(path)
-    if (v.get('app_token') != APP or v.get('table_id') != TABLE
+    if (v.get('app_token') != APP or v.get('table_id') not in (TABLE, WEEKLY_TABLE)
             or v.get('trigger_mode') != 'request_type' or v.get('trigger_field') != TYPE
             or v.get('trigger_values') != ACTIONS
             or v.get('source_field') != SOURCE or v.get('target_field') != RESULT
@@ -129,13 +130,14 @@ class MainTableFeishu(ReplicaFeishu):
 class MainState(PoolState):
     def __init__(self, root, settings):
         root = Path(root).resolve()
+        table_id = settings.get('table_id', TABLE)
         if not (root / 'scope.json').exists():
             save_private(root / 'scope.json', {'version': 1, 'workflow': 'main_table_replica',
-                'app_token': APP, 'table_id': TABLE, 'target_date': 'manual-main-table', 'items': [],
+                'app_token': APP, 'table_id': table_id, 'target_date': 'manual-main-table', 'items': [],
                 'source_field': SOURCE, 'target_field': RESULT, 'date_field': '目标日期',
                 'media_type_field': '素材类型', 'media_orientation_policy': POLICY})
         State.__init__(self, root)
-        if (self.scope.get('workflow') != 'main_table_replica' or self.scope.get('table_id') != TABLE
+        if (self.scope.get('workflow') != 'main_table_replica' or self.scope.get('table_id') != table_id
                 or self.scope.get('app_token') != APP or self.scope.get('source_field') != SOURCE
                 or self.scope.get('target_field') != RESULT):
             raise ValueError('Main-table runtime belongs to another workflow')
@@ -148,6 +150,8 @@ class MainState(PoolState):
 
     def get(self, record_id):
         item = self.items[record_id]
+        if 'weekly_logo_receipt' in item and not self.path(record_id).exists():
+            return {**item['weekly_logo_receipt'], 'record_id': record_id, 'stage': 'downloaded'}
         if item.get('existing_logo') and not self.path(record_id).exists():
             logo = item['existing_logo']
             return {'record_id': record_id, 'stage': 'analysis_ready', 'job_id': logo['job_id'],
@@ -175,12 +179,18 @@ class MainState(PoolState):
 class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, RequestRunner):
     def __init__(self, state, settings, *args, feishu=None, **kwargs):
         owned = feishu is None
-        super().__init__(state, settings, *args, feishu=MainTableFeishu() if owned else feishu, **kwargs)
+        self.table_id = settings.get('table_id', TABLE)
+        super().__init__(state, settings, *args, feishu=self._table_client() if owned else feishu, **kwargs)
         self._owns_feishu = owned
+
+    def _table_client(self):
+        client = MainTableFeishu()
+        client.table_id = self.table_id
+        return client
 
     def refresh_feishu(self):
         if self._owns_feishu and (self.feishu is None or time.monotonic() - self._feishu_auth_at >= 3600):
-            self.feishu = MainTableFeishu()
+            self.feishu = self._table_client()
             self._feishu_auth_at = time.monotonic()
 
     def observe(self, phase, **extra):
@@ -190,7 +200,7 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
         return super(RequestRunner, self).observe(phase, **extra)
 
     def destination_route(self):
-        return f'bitable/v1/apps/{APP}/tables/{TABLE}'
+        return f'bitable/v1/apps/{APP}/tables/{self.table_id}'
 
     def validate_destination_fields(self, schema):
         fields = {f['field_name']: f for f in schema}
@@ -237,8 +247,17 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
 
     def _admit(self):
         self.refresh_feishu()
+        gate = None
+        if self.table_id == WEEKLY_TABLE:
+            gate = daily.load(self.state.root / 'admission-gate.json')
+            if (gate.get('table_id') != self.table_id or gate.get('mode') not in ('pilot', 'open')
+                    or any(not isinstance(gate.get(key), list) for key in ('pilot', 'hold'))):
+                raise ValueError('Invalid weekly admission gate')
+            pilot, hold = set(gate['pilot']), set(gate['hold'])
         for candidate in self.requested_rows():
             rid = candidate['record_id']
+            if gate is not None and (rid in hold or (gate['mode'] == 'pilot' and rid not in pilot)):
+                continue
             if rid in self.state.items:
                 old = self.state.items[rid]
                 if (request_action(candidate['fields'].get(TYPE)) != '替换语言' or self.state.get(rid)['stage'] != 'verified'
@@ -253,6 +272,12 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
                 continue
             try:
                 item = plan(row)
+                if gate is not None and rid in gate.get('reuse', {}):
+                    binding = gate['reuse'][rid]
+                    if (item['action'] != '替换logo' or item.get('media_type', '视频') != '视频'
+                            or item['source'] != binding['source']):
+                        raise DemandBlocked('本行原附件或需求已变化，需要重新核对跨表成品')
+                    item['weekly_logo_receipt'] = binding['receipt']
                 if item['action'] == '替换语言':
                     if self.now() < self._video_check_after:
                         continue
@@ -274,6 +299,7 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
                     if (saved['input_fingerprint'] != input_fingerprint(row) or saved['source'] != item['source']
                             or saved.get('sources') != item.get('sources')
                             or saved.get('brand_reference') != item.get('brand_reference')
+                            or saved.get('weekly_logo_receipt') != item.get('weekly_logo_receipt')
                             or f.get(EXECUTION) not in (None, '', saved['execution_id'])):
                         raise DemandBlocked('原需求参数已变化，保留原执行记录，需先核对')
                     item = saved
@@ -287,9 +313,13 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
                             and self.settings.get('video_logo_policy') == FIXED_LOGO_POLICY):
                         item['video_logo_policy'] = FIXED_LOGO_POLICY
                     save_private(path, item)
-                current = self._write_fields(rid, {EXECUTION: item['execution_id'],
-                    PROGRESS: '上传中', MESSAGE: ('已检测到图片替换logo需求，等待Video Lab GPT Image 2'
-                        if item.get('engine') == 'videolab' else '已检测到' + item['action'] + '需求，等待上传及自动分析')})
+                if item.get('weekly_logo_receipt'):
+                    progress, message = '下载回填中', '已核对主表同一原件和参数，等待回填已有换 Logo 成片'
+                else:
+                    progress = '上传中'
+                    message = ('已检测到图片替换logo需求，等待Video Lab GPT Image 2'
+                               if item.get('engine') == 'videolab' else '已检测到' + item['action'] + '需求，等待上传及自动分析')
+                current = self._write_fields(rid, {EXECUTION: item['execution_id'], PROGRESS: progress, MESSAGE: message})
                 cf = current['fields']
                 if (request_action(cf.get(TYPE)) != item['action'] or cf.get(EXECUTION) != item['execution_id']
                         or input_fingerprint(current) != item['input_fingerprint'] or cf.get(RESULT)):
@@ -317,7 +347,9 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
             view = job.get('logo_replace_view') or {}
             if step_state(job, 'logo') != 'ready' or not view.get('result_file'):
                 return
-            if job.get('source_name') and job['source_name'] != item['source_name']:
+            reused = (old or {}).get('weekly_logo_receipt') or {}
+            if (job.get('source_name') and job['source_name'] != item['source_name']
+                    and reused.get('job_id') != job_id):
                 raise DemandBlocked('原任务素材名称与当前记录不一致')
             settings = self.api.translation_settings()
             if not settings.get('available') or any(lang not in settings.get('enabled', []) for lang in item['languages']):
@@ -473,9 +505,10 @@ def main(argv=None):
                           'progress': daily.load(progress) if progress.exists() else None}, ensure_ascii=False)); return
     if args.action == 'plan':
         # Read-only, without initializing a Replica account or creating runtime scope.
-        obj = MainRunner.__new__(MainRunner); obj.feishu = ReplicaFeishu(); obj.route = obj.destination_route()
+        obj = MainRunner.__new__(MainRunner); obj.table_id = settings['table_id']
+        obj.feishu = obj._table_client(); obj.route = obj.destination_route()
         print(json.dumps({'requested_record_ids': [r['record_id'] for r in obj.requested_rows()],
-                          'business_submitted': False, 'table_id': TABLE}, ensure_ascii=False)); return
+                          'business_submitted': False, 'table_id': settings['table_id']}, ensure_ascii=False)); return
     if not settings.get('watcher_enabled') or not 1 <= args.poll_interval <= 300:
         raise ValueError('Main-table watcher is disabled or polling interval invalid')
     args.run_dir.mkdir(parents=True, exist_ok=True)
@@ -493,7 +526,7 @@ def main(argv=None):
     except BlockingIOError:
         os.close(fd); print(json.dumps({'already_running': True})); return
     worker = {'pid': os.getpid(), 'started_at': time.time(), 'phase': 'initializing',
-              'table_id': TABLE, 'trigger_mode': 'request_type', 'trigger_field': TYPE,
+              'table_id': settings['table_id'], 'trigger_mode': 'request_type', 'trigger_field': TYPE,
               'trigger_values': ACTIONS, 'demand_pool_bound': False,
               'auth_mode': settings.get('auth_mode'), 'video_logo_policy': settings.get('video_logo_policy'),
               'usage_risk_enabled': bool(settings['fields'].get(USAGE_RISK))}
