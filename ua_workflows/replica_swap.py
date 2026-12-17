@@ -18,15 +18,69 @@ def swap_segments(job):
 def swap_status(job):
     segments = swap_segments(job)
     dashboard = job.get('dashboard') or {}
-    if job.get('status') in {'error', 'interrupted'} or dashboard.get('has_error'):
-        state = 'error'
-    elif job.get('status') in BUSY or dashboard.get('running'):
+    if (job.get('status') in BUSY or job.get('status') == 'processing'
+            or dashboard.get('running') or job.get('retrying')):
         state = 'running'
+    elif job.get('status') in {'error', 'interrupted'} or dashboard.get('has_error'):
+        state = 'error'
     elif segments and all(isinstance(row['video_file'], str) and row['video_file'] for row in segments):
         state = 'ready'
     else:
         state = 'waiting'
     return state, segments
+
+
+def _is_happywan_value(value):
+    return isinstance(value, str) and 'happywan' in value.lower()
+
+
+def swap_fallback_info(job):
+    """Inspect current swap output metadata to detect happywan fallback without reading stale versions."""
+    models = []
+    happywan_segments = []
+    segments = job.get('segments') or []
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        task = seg.get('task') if isinstance(seg.get('task'), dict) else {}
+        candidates = (
+            seg.get('video_model'), task.get('model'), task.get('fallback_model'),
+            seg.get('fallback_model'), task.get('provider'), task.get('adapter_kind'),
+        )
+        for item in candidates[:4]:
+            if isinstance(item, str) and item and item not in models:
+                models.append(item)
+        if any(_is_happywan_value(item) for item in candidates):
+            index = seg.get('index')
+            if isinstance(index, int) and index not in happywan_segments:
+                happywan_segments.append(index)
+    target_file = (
+        segments[0].get('video_file')
+        if len(segments) == 1 and isinstance(segments[0], dict)
+        else job.get('final_file')
+    )
+    version_happywan = False
+    if isinstance(target_file, str) and target_file:
+        for collection in ('completed_videos', 'video_versions'):
+            for entry in job.get(collection) or []:
+                if not isinstance(entry, dict) or entry.get('file') != target_file:
+                    continue
+                model = entry.get('model')
+                if isinstance(model, str) and model and model not in models:
+                    models.append(model)
+                if _is_happywan_value(model):
+                    version_happywan = True
+    if not models:
+        for key in ('video_model', 'story_video_model'):
+            value = job.get(key)
+            if isinstance(value, str) and value and value not in models:
+                models.append(value)
+    happywan = bool(happywan_segments) or version_happywan or any(_is_happywan_value(m) for m in models)
+    return {'models': models, 'happywan': happywan, 'happywan_segments': happywan_segments}
+
+
+def swap_model_note(job):
+    return '已自动切换 happywan 生成。' if swap_fallback_info(job)['happywan'] else ''
 
 
 def replacements_inactive(api, job):

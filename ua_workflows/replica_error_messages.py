@@ -145,6 +145,10 @@ def _explanation(error, *, stage=None, trusted=False, pool=False, validation=Fal
         outcome, pool_stage = 'manual', 'processing'
         cause = '平台接口返回鉴权失败，提示接口密钥无效'
         action = '请先核对平台接口配置；确认恢复后再重试'
+    elif has('fal.ai', '深度视频接口连接失败'):
+        outcome, pool_stage = 'failed', 'swap'
+        cause = '平台调用外部深度视频服务（fal.ai）连接超时或失败，原任务已结束'
+        action = '请核对原任务后选择「继续执行」重新生成'
     elif has('task_busy', 'wait for the active task'):
         outcome, pool_stage = 'manual', 'swap'
         cause = '同一视频的上一条任务仍在处理，暂时不能替换参考图或启动下一条'

@@ -18,7 +18,7 @@ from ua_workflows.social_chat_product_identity import normalize
 
 BUCKETS = (
     'download_failed', 'original_url_missing', 'playable_archived',
-    'landscape_excluded', 'relaunch_excluded', 'clip_intraday_removed',
+    'landscape_excluded', 'orientation_pending', 'relaunch_excluded', 'clip_intraday_removed',
     'clip_crossday_removed', 'content_excluded', 'content_held',
     'previous_template_removed', 'previous_template_pending',
     'template_variant_removed', 'selected',
@@ -117,7 +117,7 @@ def aggregate(rows, groups):
             item.get('collector_relaunch_excluded', False) for item in items
         )
         result['dedupe_removed'] = sum(result[k] for k in DEDUPE)
-        result['held'] = result['content_held'] + result['previous_template_pending']
+        result['held'] = result['orientation_pending'] + result['content_held'] + result['previous_template_pending']
         require(sum(result[k] for k in BUCKETS) == result['new'], 'Funnel does not reconcile')
         return result
 
@@ -138,7 +138,10 @@ def evidence_rows(base):
     byref = {(i['collection_ref']['preset'], i['collection_ref']['page'],
               i['collection_ref']['card'], i['ad_id']): i for i in media}
     require(len(byref) == len(media), 'Duplicate original-media index reference')
-    land = {i['id'] for i in load(base/'excluded-landscape.json')['items']}
+    orientation = load(base/'excluded-landscape.json')
+    land = {i['id'] for i in orientation['items']}
+    orientation_pending = {i['id']: i for i in orientation.get('pending', [])}
+    require(not land.intersection(orientation_pending), 'Conflicting orientation decisions')
     relaunch = {i['id'] for i in load(base/'relaunch-exclusions.json')}
     plan = load(base/'pre-review/plan.json')
     clip = {key.split(':')[1]: value for key, value in plan['decisions'].items()}
@@ -180,6 +183,11 @@ def evidence_rows(base):
                     state = 'landscape_excluded'
                 elif id in relaunch:
                     state = 'relaunch_excluded'
+                elif id in orientation_pending:
+                    pending = orientation_pending[id]
+                    require(pending['source_sha256'] == item['sha256'] and
+                            pending['source_bytes'] == item['size'], 'Pending orientation source binding mismatch')
+                    state = 'orientation_pending'
                 elif clip[id]['status'] == 'intraday_removed':
                     state = 'clip_intraday_removed'
                 elif clip[id]['status'] == 'crossday_removed':
@@ -210,6 +218,8 @@ def evidence_rows(base):
             rows[-1]['collector_relaunch_excluded'] = True
     result = Counter(r['status'] for r in rows)
     require(result['landscape_excluded'] == len(land) and result['relaunch_excluded'] == len(relaunch) + early_relaunch, 'First gates mismatch')
+    require(result['orientation_pending'] == len(orientation_pending.keys() - relaunch),
+            'Pending orientation evidence mismatch')
     require(result['clip_intraday_removed'] == plan['counts'].get('intraday_removed', 0) and
             result['clip_crossday_removed'] == plan['counts'].get('crossday_removed', 0), 'CLIP evidence mismatch')
     require(result['selected'] == len(selected) == selection['selected_count'], 'Selection evidence mismatch')
@@ -288,7 +298,8 @@ def product_sections(products):
 
 def build_card(stats, url):
     t = stats['total']
-    require(sum(t[k] for k in BUCKETS) == t['new'], 'Funnel does not reconcile')
+    require(sum(t.get(k, 0) if k == 'orientation_pending' else t[k] for k in BUCKETS) == t['new'],
+            'Funnel does not reconcile')
     require(stats['verified_records'] == t['selected'], 'Selected/verified count mismatch')
     def md(text):
         return {'tag':'div','text':{'tag':'lark_md','content':text}}
@@ -369,8 +380,13 @@ def send(base, config, client):
         payload_path = base/'report/payload.json'
         if receipt_path.exists():
             receipt = load(receipt_path)
-            require(receipt['chat_id'] == destination['chat_id'], 'Existing report destination changed')
             require(receipt.get('message_id'), 'Unknown send intent cannot be replayed')
+            if receipt['chat_id'] != destination['chat_id']:
+                snapshot_path = base/'config-snapshot.json'
+                snapshot = load(snapshot_path) if snapshot_path.is_file() else {}
+                saved_setting = snapshot.get('daily_workflow', {}).get('completion_broadcast', {})
+                saved_destination = snapshot.get(saved_setting.get('destination'), {})
+                require(receipt['chat_id'] == saved_destination.get('chat_id'), 'Existing report destination does not match the batch configuration')
             payload = load(payload_path)
             require(digest(payload['card']) == receipt['card_sha256'], 'Sent report payload changed')
             if receipt.get('status') == 'recorded_by_external_api_ack':

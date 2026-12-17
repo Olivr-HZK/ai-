@@ -18,7 +18,7 @@ from ua_workflows.replica_main_translation import MainTranslationMixin
 from ua_workflows.replica_main_images import MainImagesMixin, plan_images
 from ua_workflows.replica_main_fixed_logo import MainFixedLogoMixin
 from ua_workflows.replica_logo_workflow import POLICY as FIXED_LOGO_POLICY
-from ua_workflows.replica_studio_api import ReplicaError, save_private
+from ua_workflows.replica_studio_api import LOGO_USAGE_RISKS, ReplicaError, logo_review_fields, logo_usage_risk, save_private
 from ua_workflows.social_chat_media_orientation import POLICY
 from ua_workflows.social_chat_replica import APP, TABLE, State, ReplicaFeishu, source_identity, TERMINAL
 from ua_workflows.replica_recovery import UNKNOWN
@@ -30,6 +30,7 @@ CONFIG = ROOT / 'config/replica_main_table.json'
 TYPE, LANGUAGE, PORTRAIT = '复刻需求类型', '复刻目标语言', '复刻人物参考图'
 STATUS, PROGRESS, MESSAGE = '复刻需求状态', '复刻执行进度', '复刻执行说明'
 EXECUTION, JOB = '复刻执行标识', '复刻任务ID'
+USAGE_RISK = '换logo风险'
 SOURCE, RESULT = '竞品素材（图片/视频/Playable）去除男频', '复刻附件'
 ACTIONS = ['替换logo', '替换语言']
 
@@ -90,19 +91,27 @@ def plan(row, *, existing_logo=False):
 
 
 class MainTableFeishu(ReplicaFeishu):
-    """Use the public batch reader for single main-table records, without writes."""
+    """Use only the allowed read endpoints when refreshing an expired token."""
+    table_id = TABLE
+
     def call(self, method, route, **kwargs):
-        prefix = f'bitable/v1/apps/{APP}/tables/{TABLE}/records/'
+        prefix = f'bitable/v1/apps/{APP}/tables/{self.table_id}/records/'
         rid = route[len(prefix):] if route.startswith(prefix) else ''
-        if method != 'GET' or not re.fullmatch(r'rec[A-Za-z0-9]+', rid):
+        single = method == 'GET' and re.fullmatch(r'rec[A-Za-z0-9]+', rid)
+        search = method == 'POST' and route == prefix + 'search'
+        if not (single or search):
             return super().call(method, route, **kwargs)
         refreshed = False
         while True:
             try:
+                if search:
+                    return super().call(method, route, **kwargs)
                 value = super().call('POST', prefix + 'batch_get', json={'record_ids': [rid]})
                 break
             except ValueError as error:
-                if 'code=99991663' in str(error) and not refreshed:
+                if any(code in str(error) for code in ('code=99991663', 'code=99991668')):
+                    if refreshed:
+                        raise ReplicaError('read_failed', 'Feishu read credentials are temporarily unavailable') from None
                     self.__init__()
                     refreshed = True
                     continue
@@ -143,7 +152,8 @@ class MainState(PoolState):
             logo = item['existing_logo']
             return {'record_id': record_id, 'stage': 'analysis_ready', 'job_id': logo['job_id'],
                     'project_id': logo['job_id'], 'logo_prerequisite_complete': True,
-                    'prerequisite_logo_result_file': logo['result_file']}
+                    'prerequisite_logo_result_file': logo['result_file'],
+                    'logo_usage_risk': logo.get('usage_risk')}
         return super().get(record_id)
 
     def install_followup(self, item):
@@ -186,6 +196,12 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
         fields = {f['field_name']: f for f in schema}
         types = {TYPE: (3, 4), LANGUAGE: 4, PORTRAIT: 17, STATUS: 3, PROGRESS: 3, MESSAGE: 1,
                  EXECUTION: 1, JOB: 1, SOURCE: 17, RESULT: 17}
+        if self.settings['fields'].get(USAGE_RISK):
+            types[USAGE_RISK] = 3
+            risk_field = fields.get(USAGE_RISK, {})
+            options = (risk_field.get('property') or {}).get('options', [])
+            if not set(LOGO_USAGE_RISKS) <= {option.get('name') for option in options}:
+                raise ValueError('Main-table usage risk select options changed')
         for name, kind in types.items():
             if (fields.get(name, {}).get('field_id') != self.settings['fields'].get(name)
                     or fields[name]['type'] not in (kind if isinstance(kind, tuple) else (kind,))):
@@ -319,7 +335,8 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
                              for entry in existing_translations.values())
                 item.update(execution_id=str(uuid.uuid4()), requested_at=self.now(), trigger_mode='request_type',
                             existing_attachments=attachments,
-                            existing_logo={'job_id': job_id, 'result_file': view['result_file']},
+                            existing_logo={'job_id': job_id, 'result_file': view['result_file'],
+                                           'usage_risk': logo_review_fields(job)['logo_usage_risk']},
                             translation_policy='legacy-voice' if legacy else 'text-voice-remove-cta-v1')
                 if old:
                     previous = self.state.get(rid)
@@ -399,6 +416,7 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
                  'source_failed': '失败', 'needs_review': '需人工处理'}
         self.refresh_feishu()
         rows = {r['record_id']: r for r in self.requested_rows()}
+        risk_only_writes = 0
         for v in self.state.all():
             rid = v['record_id']; row = rows.get(rid)
             if row is None:
@@ -420,10 +438,22 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
             if v['stage'] == 'verified':
                 fields[STATUS] = '结果返回'
                 fields[MESSAGE] = review_message or '成品已下载核验并写回本行复刻附件'
+                if self.settings['fields'].get(USAGE_RISK) and not self._is_image(rid):
+                    delivered = {a['token'] for a in v.get('attachment_receipts', []) if a.get('token')}
+                    if v.get('feishu_token'):
+                        delivered.add(v['feishu_token'])
+                    if delivered and delivered <= {a.get('file_token') for a in row['fields'].get(RESULT) or []}:
+                        fields[USAGE_RISK] = logo_usage_risk(v)
             # Feishu omits empty text cells or returns null after clearing them.
             # Progress fields here are text/select values; an empty cell already
             # satisfies an empty message and must not trigger another write.
-            if any((row['fields'].get(k) or '') != value for k, value in fields.items()):
+            changed = {k for k, value in fields.items() if (row['fields'].get(k) or '') != value}
+            if changed == {USAGE_RISK}:
+                # Let older verified rows catch up without monopolizing request scans.
+                if risk_only_writes >= 5:
+                    continue
+                risk_only_writes += 1
+            if changed:
                 self._write_fields(rid, fields)
 
 
@@ -465,7 +495,8 @@ def main(argv=None):
     worker = {'pid': os.getpid(), 'started_at': time.time(), 'phase': 'initializing',
               'table_id': TABLE, 'trigger_mode': 'request_type', 'trigger_field': TYPE,
               'trigger_values': ACTIONS, 'demand_pool_bound': False,
-              'auth_mode': settings.get('auth_mode'), 'video_logo_policy': settings.get('video_logo_policy')}
+              'auth_mode': settings.get('auth_mode'), 'video_logo_policy': settings.get('video_logo_policy'),
+              'usage_risk_enabled': bool(settings['fields'].get(USAGE_RISK))}
     save_private(args.run_dir / 'worker.json', worker)
     try:
         (args.run_dir / 'pause-requested').unlink(missing_ok=True)

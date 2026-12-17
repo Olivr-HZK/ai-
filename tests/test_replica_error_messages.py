@@ -124,6 +124,7 @@ def test_pool_writeback_and_notification_use_same_readable_explanation(tmp_path,
 
 
 @pytest.mark.parametrize('reason,status', [('copyright restrictions', '失败'), ('IMAGE_SAFETY', '失败'),
+                                           ('fal.ai 深度视频接口连接失败：[Errno 110] Connection timed out', '失败'),
                                            ('result_unknown copyright restrictions', '需人工处理'),
                                            ('SSL handshake timed out', '需人工处理')])
 def test_pool_uses_one_status_and_explanation_across_paths(reason, status):
@@ -132,3 +133,6 @@ def test_pool_uses_one_status_and_explanation_across_paths(reason, status):
     pairs = [pool.pool_failure(e, rejected=isinstance(e, pool.PlatformRejected)) for e in cases]
     assert pairs[0] == pairs[1] == pairs[2]
     assert pairs[0][1]['复刻状态'] == status
+    if 'fal.ai' in reason:
+        assert '外部深度视频服务（fal.ai）' in pairs[0][1]['执行说明']
+        assert '稍后继续查询' not in pairs[0][1]['执行说明']

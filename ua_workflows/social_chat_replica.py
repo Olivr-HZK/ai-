@@ -827,7 +827,7 @@ class Runner:
             if item.get('ok'):
                 value['stage'] = 'logo_ready' if item['code'] == 'already_done' else 'logo_accepted'
                 if item['code'] == 'already_done':
-                    value.update({key: item[key] for key in ('visual_review_flagged', 'visual_review_message')
+                    value.update({key: item[key] for key in ('visual_review_flagged', 'visual_review_message', 'logo_usage_risk')
                                   if key in item})
             elif item.get('code') == 'not_submitted':
                 value['stage'] = 'analysis_ready'

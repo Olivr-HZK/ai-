@@ -157,9 +157,11 @@ def prepare_attachment(source, *, source_sha256, name, variants_dir, original_me
 
 
 def upload_for_ingestion(client, config, source, *, source_sha256, name, unique_key,
-                         receipt_path, variants_dir, original_media=None):
+                         receipt_path, variants_dir, original_media=None, review=None):
     """Submit a fresh upload once, or reuse an independently bound saved token."""
     source = Path(source)
+    from .social_chat_content_policy import require_safe_admission
+    require_safe_admission(config.get('content_safety_policy'), review, [source_sha256], allow_subset=True)
     receipt_path = Path(receipt_path)
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     target = config['feishu']

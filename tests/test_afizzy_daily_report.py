@@ -134,13 +134,44 @@ def test_collector_relaunch_is_neither_downloaded_nor_failed(tmp_path):
         report.evidence_rows(tmp_path)
 
 
+def test_orientation_pending_is_held_before_clip(tmp_path):
+    source = {'preset': 'tool', 'pageNumber': 1, 'cardIndex': 2, 'adId': 'truncated',
+              'kind': 'image', 'state': 'complete', 'firstDiscovered': '2026-11-04',
+              'sha256': 'source-sha', 'bytes': 1024,
+              'metadata': {'fields': {'appName': {'value': 'Emochi Android'},
+                                      'platform': {'value': 'Android'}}}}
+    media = {'collection_ref': {'preset': 'tool', 'page': 1, 'card': 2},
+             'ad_id': 'truncated', 'id': 'R1', 'sha256': 'source-sha', 'size': 1024}
+    orientation = {'items': [], 'pending': [{'id': 'R1', 'decision': 'pending',
+                                            'source_sha256': 'source-sha', 'source_bytes': 1024}]}
+    files = {
+        'source-ledger.json': [source], 'all-downloaded-media-index.json': [media],
+        'excluded-landscape.json': orientation, 'relaunch-exclusions.json': [],
+        'pre-review/plan.json': {'decisions': {}, 'counts': {}},
+        'review_observations.json': {'items': []},
+        'selection.json': {'items': [], 'target_date': '2026-11-04', 'selected_count': 0},
+        'previous-day-template-review.json': {'matches': {}, 'pending': {}},
+        'template-groups.json': [],
+    }
+    for name, value in files.items():
+        report.save(tmp_path / name, value)
+    stats = report.aggregate(report.evidence_rows(tmp_path), GROUPS)['total']
+    assert stats['downloaded'] == stats['orientation_pending'] == stats['held'] == 1
+    assert stats['unavailable'] == stats['selected'] == 0
+
+    orientation['pending'][0]['source_bytes'] += 1
+    report.save(tmp_path / 'excluded-landscape.json', orientation)
+    with pytest.raises(ValueError, match='Pending orientation source binding mismatch'):
+        report.evidence_rows(tmp_path)
+
+
 def test_all_gate_counts_partition_new_and_product_totals():
     data=[{'id':str(i),'ad_id':str(i),'app':'Emochi Android' if i%2 else 'EMOCHI World iOS',
            'os':'Android' if i%2 else 'iOS','kind':'video','status':bucket}
           for i,bucket in enumerate(report.BUCKETS)]
     result=report.aggregate(data,GROUPS)
     assert result['total']['new']==len(report.BUCKETS)
-    assert result['total']['dedupe_removed']==4 and result['total']['held']==2
+    assert result['total']['dedupe_removed']==4 and result['total']['held']==3
     assert len(result['products'])==1
     assert all(result['products'][0][key]==value for key,value in result['total'].items())
 
@@ -280,6 +311,36 @@ def test_readback_failure_resumes_with_get_only(base):
     client.read_fails=False
     assert report.send(base,config(),client)['status']=='verified'
     assert len(client.posts)==1
+
+
+def test_destination_switch_routes_new_reports_and_preserves_old_receipts(base):
+    old_config = config()
+    report.save(base/'config-snapshot.json', old_config)
+
+    class SwitchedClient(Client):
+        def call(self, method, route, **kwargs):
+            if route == 'im/v1/chats/oc_new':
+                return {'name': 'Afizzy group', 'chat_mode': 'group'}
+            response = super().call(method, route, **kwargs)
+            if method == 'POST':
+                response['chat_id'] = kwargs['json']['receive_id']
+            return response
+
+    client = SwitchedClient()
+    old_receipt = report.send(base, old_config, client)
+    new_config = copy.deepcopy(old_config)
+    new_config['daily_workflow']['completion_broadcast']['destination'] = 'afizzy_completion_report'
+    new_config['afizzy_completion_report'] = {
+        'enabled': True, 'mention_all': False, 'chat_id': 'oc_new', 'chat_name': 'Afizzy group'}
+    checked = report.send(base, new_config, client)
+    assert checked['status'] == 'verified'
+    assert (checked['chat_id'], checked['message_id']) == (old_receipt['chat_id'], old_receipt['message_id'])
+    assert [post['receive_id'] for post in client.posts] == ['oc_allowed']
+
+    new_batch = base/'new-batch'
+    new_batch.mkdir()
+    assert report.send(new_batch, new_config, client)['chat_id'] == 'oc_new'
+    assert [post['receive_id'] for post in client.posts] == ['oc_allowed', 'oc_new']
 
 
 def test_group_change_blocks_before_send(base):

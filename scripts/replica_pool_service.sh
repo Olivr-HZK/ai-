@@ -4,6 +4,8 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 
 mkdir -p data/replica-pool-watch data/replica-pool-run
+# Replica 默认换人音频被拒后自动切换 happywan，换人监听默认关闭本地去配乐。
+export REPLICA_POOL_DISABLE_BGM="${REPLICA_POOL_DISABLE_BGM:-1}"
 SELECTIVE_ARGS=()
 if [[ "${REPLICA_POOL_SELECTIVE_SWAP:-0}" == 1 ]]; then
   SELECTIVE_ARGS=(--selective-swap)

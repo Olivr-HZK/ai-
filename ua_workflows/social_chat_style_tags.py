@@ -1,5 +1,7 @@
 """Evidence-backed style labels, separate from character/content eligibility."""
 
+from ua_workflows import social_chat_meme_style as meme
+
 STYLE_VERSION = 'character-style-v2'
 STYLE_FIELD = '风格标签'
 LEGACY_STYLE_VERSION = 'character-style-v1'
@@ -11,6 +13,8 @@ STYLE_TAGS = ('日式漫画', '韩式漫画', '欧美写实', '东亚写实', '�
 def style_policy(version=STYLE_VERSION):
     if version == STYLE_VERSION:
         tags = STYLE_TAGS
+    elif version == meme.STYLE_VERSION:
+        tags = (*STYLE_TAGS, meme.LABEL)
     elif version == LEGACY_STYLE_VERSION:
         tags = LEGACY_STYLE_TAGS
     else:
@@ -30,6 +34,10 @@ def validate_style(scope, review):
         return None  # Historical scopes do not acquire a new review requirement.
     validate_style_policy(policy)
     tags = review.get('style_tags')
+    if review.get('review_policy') == meme.CONTENT_VERSION or (isinstance(tags, list) and meme.LABEL in tags):
+        if review.get('review_policy') != meme.CONTENT_VERSION or policy['version'] != meme.STYLE_VERSION:
+            raise ValueError('Meme style tag requires the matching content and style policies')
+        meme.validate_style_contract(review)
     if review.get('decision') != 'keep':
         if tags:
             raise ValueError('Excluded/pending content must not carry formal style tags')

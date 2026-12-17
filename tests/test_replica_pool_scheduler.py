@@ -113,6 +113,56 @@ def test_same_source_next_row_starts_after_result_delivery(setup):
     assert [r['record_id'] for r, _ in launched] == ['a1', 'b', 'a2']
 
 
+def test_browser_auth_breaker_pauses_only_selective_rows_and_resumes_when_ready(tmp_path):
+    from ua_workflows.replica_role_selection import ROLE_SELECTION_FIELD
+
+    now = [1000.0]
+    bridge = [None]  # Bridge initially down
+    records = [
+        row('sel1', 'S1', **{ROLE_SELECTION_FIELD: ['C1']}),
+        row('sel2', 'S2', **{ROLE_SELECTION_FIELD: ['C1']}),
+        row('ord1', 'O1'),
+    ]
+    launched = []
+
+    def launch(record, admission, *fds):
+        proc = Process(admission, *fds)
+        launched.append((record, proc))
+        return proc
+
+    def prepare(record):
+        return {'video_key': record['fields']['原视频'][0]['name'], 'source_path': None}
+
+    scheduler = PoolScheduler(
+        tmp_path, lambda: records, prepare, launch, max_workers=3,
+        preparers=ImmediatePool(), clock=lambda: now[0], selective=True,
+        can_launch=lambda rec, ts: pool.browser_auth_ready(tmp_path, rec, ts, probe_bridge=lambda: bridge[0]),
+    )
+    try:
+        tick(scheduler)
+        # Ordinary device-mode row launches normally; both selective rows are circuit-broken.
+        assert [r['record_id'] for r, _ in launched] == ['ord1']
+        status = json.loads((tmp_path / 'scheduler' / 'status.json').read_text())
+        assert set(status['paused_launch'].get('read_failed', [])) == {'sel1', 'sel2'}
+
+        # Bridge recovers, but cooldown still active until now + 180s -> still paused.
+        bridge[0] = {'authenticated': True}
+        now[0] += 60
+        tick(scheduler)
+        assert [r['record_id'] for r, _ in launched] == ['ord1']
+
+        # After cooldown expires, probe succeeds, breaker clears, and selective rows launch.
+        now[0] += 130
+        tick(scheduler)
+        assert {r['record_id'] for r, _ in launched} == {'ord1', 'sel1', 'sel2'}
+        assert not pool.browser_auth_breaker_path(tmp_path).exists()
+    finally:
+        for _, proc in launched:
+            if proc.fds:
+                proc.finish()
+        scheduler.close()
+
+
 def test_cast_input_wait_releases_source_and_later_claims_current_attachments(setup):
     scheduler, rows, launched, *_ = setup
     tick(scheduler)

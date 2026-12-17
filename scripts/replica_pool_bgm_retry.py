@@ -29,6 +29,13 @@ from ua_workflows.replica_role_selection import ROLE_SELECTION_FIELD  # noqa: E4
 from ua_workflows.replica_studio_api import ReplicaAPI, ReplicaError, identifier, save_private  # noqa: E402
 
 
+PAUSED = True
+PAUSED_MESSAGE = (
+    '手动去配乐重跑脚本已暂停：Replica 现支持默认换人音频拒绝后自动切换 happywan 生成，'
+    '请直接走正常换人监听流程；如确需处理历史单条，请显式传入 --allow-paused。'
+)
+
+
 def read(path):
     return json.loads(path.read_text())
 
@@ -113,7 +120,9 @@ def align_story_for_music(story, story_end, output):
     return output
 
 
-def run(runner, rid, audio_entry, *, check_only=False, analyze_only=False):
+def run(runner, rid, audio_entry, *, check_only=False, analyze_only=False, allow_paused=False):
+    if PAUSED and not allow_paused:
+        raise RuntimeError(PAUSED_MESSAGE)
     root = runner.dir
     claim = read(root / 'scheduler' / 'records' / f'{rid}.json')
     sha = claim['video_key']
@@ -239,13 +248,16 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--check-only', action='store_true')
     modes.add_argument('--analyze-only', action='store_true')
+    parser.add_argument('--allow-paused', action='store_true', help='仅在明确排查历史单条时覆盖暂停门禁')
     args = parser.parse_args()
+    if PAUSED and not args.allow_paused:
+        raise SystemExit(PAUSED_MESSAGE)
     root = Path('data/replica-pool-run').resolve()
     account = read(root / 'scheduler' / 'account.json')['account_id']
     api = ReplicaAPI.configured(auth_mode='device', expected_account=account, confirm_paid=True)
     runner = Runner(root, Feishu(), api, api.authenticate(), False, auth_mode='device', selective=True)
     run(runner, args.record_id, args.verified_audio_entry.resolve(),
-        check_only=args.check_only, analyze_only=args.analyze_only)
+        check_only=args.check_only, analyze_only=args.analyze_only, allow_paused=args.allow_paused)
 
 
 if __name__ == '__main__':

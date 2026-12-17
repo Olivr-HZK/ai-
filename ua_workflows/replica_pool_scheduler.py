@@ -110,7 +110,7 @@ def finished_phase(path):
 
 
 class PoolScheduler:
-    def __init__(self, root, scan, prepare, launch, *, max_workers=3, clock=time.time, preparers=None, review_change=None, report_unowned=None, report_wait=None, selective=False):
+    def __init__(self, root, scan, prepare, launch, *, max_workers=3, clock=time.time, preparers=None, review_change=None, report_unowned=None, report_wait=None, can_launch=None, selective=False):
         if not 1 <= max_workers <= 8:
             raise ValueError('parallel workers must be between 1 and 8')
         self.root = Path(root)
@@ -120,6 +120,7 @@ class PoolScheduler:
         self.review_change = review_change
         self.report_unowned = report_unowned
         self.report_wait = report_wait
+        self.can_launch = can_launch
         self.limit, self.clock = max_workers, clock
         self.selective = selective
         self.jobs = {p.stem: json.loads(p.read_text()) for p in (self.folder / 'records').glob('*.json')}
@@ -182,6 +183,7 @@ class PoolScheduler:
                                 'phase': job.get('phase', 'prepare_wait'),
                                 'prepare_error': type(error).__name__, 'retry_at': now + 30})
 
+        paused_launch = {}
         ordered_rows = sorted(rows.items(), key=lambda item: item[0] not in reserved.values())
         for rid, row in ordered_rows:
             if not supported_row(row, self.selective):
@@ -230,6 +232,11 @@ class PoolScheduler:
                 continue  # Do not replay a stale pre-completion table snapshot.
             if job.get('retry_at', 0) > now:
                 continue
+            if self.can_launch is not None:
+                launch_ok, pause_reason = self.can_launch(row, now)
+                if not launch_ok:
+                    paused_launch.setdefault(pause_reason or 'paused', []).append(rid)
+                    continue
             if rid in self.ready and self.ready[rid][0] != signature:
                 del self.ready[rid]
             if rid not in self.ready:
@@ -303,6 +310,7 @@ class PoolScheduler:
                          rid for rid, row in rows.items() if has_role_selection(row) and not supported_row(row, self.selective)
                          and scalar(row['fields'].get('需求状态')) == '已验收'
                          and scalar(row['fields'].get('复刻状态')) not in {'已完成', '失败'}],
+                     'paused_launch': paused_launch,
                      'processes': {rid: p.pid for rid, p in self.processes.items()}})
 
     def wait_note(self, row, note):

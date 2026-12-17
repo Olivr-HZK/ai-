@@ -291,7 +291,8 @@ def logo_many(api, ids, checkpoint, *, on_result=None, options=None, require_tri
 
 
 PUBLIC_JOB_FIELDS = ('id', 'project_id', 'status', 'revision', 'message', 'error', 'last_action',
-                     'dashboard', 'step_states', 'logo_replace_view', 'translation', 'source_story', 'video_route')
+                     'dashboard', 'step_states', 'logo_replace_view', 'translation', 'source_story', 'video_route',
+                     'retrying', 'video_model', 'story_video_model')
 
 
 def status_many(api, ids, *, stage=None, timeout=3600, interval=3.5, include_analysis=False, wait=time.sleep):

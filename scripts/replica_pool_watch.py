@@ -59,6 +59,14 @@ def link_ids(value):
     return []
 
 
+def append_watch_log(path, record, *, limit=16 * 2**20):
+    # The existing watch.lock gives this loop exclusive ownership of the log.
+    if path.exists() and path.stat().st_size >= limit:
+        path.replace(path.with_suffix('.log.1'))
+    with path.open('a') as stream:
+        stream.write(record + '\n')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--run-dir', default='data/replica-pool-watch')
@@ -96,6 +104,7 @@ def main():
     print('监听启动：只读 ' + POOL, flush=True)
 
     source_cache = {}
+    last_items = None
     try:
         while True:
             started = time.time()
@@ -105,8 +114,7 @@ def main():
                 rows = feishu.call('POST', f'bitable/v1/apps/{APP}/tables/{POOL}/records/search',
                                    params={'page_size': 500, 'user_id_type': 'open_id'}, json={}).get('items', [])
             except Exception as error:  # 超时或 token 失效都不结束进程，下一轮再试
-                with log_path.open('a') as log:
-                    log.write(f'{time.strftime("%Y-%m-%dT%H:%M:%S")} 读取失败 {type(error).__name__}: {error}\n')
+                append_watch_log(log_path, f'{time.strftime("%Y-%m-%dT%H:%M:%S")} 读取失败 {type(error).__name__}: {error}')
                 print('读取失败，稍后重试：', error, flush=True)
                 if '99991663' in str(error) or 'Invalid access token' in str(error):
                     feishu, token_at = Feishu(), time.time()
@@ -200,14 +208,15 @@ def main():
             state = {'checked_at': time.strftime('%Y-%m-%dT%H:%M:%S'), 'total': len(items),
                      'counts': counts, 'items': items}
             state_path.write_text(json.dumps(state, ensure_ascii=False, indent=1))
-            with log_path.open('a') as log:
-                log.write(state['checked_at'] + ' ' + json.dumps(
+            if items != last_items:
+                append_watch_log(log_path, state['checked_at'] + ' ' + json.dumps(
                     {'total': len(items), 'counts': counts,
                      'rows': [{k: i[k] for k in ('需求名称', '需求状态', '判断', '顺序')} for i in items]},
-                    ensure_ascii=False) + '\n')
-            print(state['checked_at'], 'total', len(items), counts, flush=True)
-            for i in items:
-                print('  -', i['需求名称'], '|', i['需求状态'], '|', i['判断'], '|', i['顺序'], flush=True)
+                    ensure_ascii=False))
+                print(state['checked_at'], 'total', len(items), counts, flush=True)
+                for i in items:
+                    print('  -', i['需求名称'], '|', i['需求状态'], '|', i['判断'], '|', i['顺序'], flush=True)
+                last_items = items
             if args.once:
                 return 0
             time.sleep(max(1.0, args.interval - (time.time() - started)))

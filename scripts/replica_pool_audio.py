@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -11,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ua_workflows.replica_audio_local import AudioReviewRequired, prepare_local_audio  # noqa: E402
 from ua_workflows.replica_audio import restore_bgm, verified_audio_cache  # noqa: E402
+from ua_workflows.replica_audio_review import repair_audio  # noqa: E402
 from ua_workflows.replica_pool_state import require_sha256, sha256_file  # noqa: E402
 
 
@@ -27,6 +29,13 @@ def main():
     vocals = prepare.add_mutually_exclusive_group(required=True)
     vocals.add_argument('--demucs-checkpoint', type=Path)
     vocals.add_argument('--reviewed-vocals', type=Path)
+    repair = commands.add_parser('repair', help='Try bounded revisions of flagged speech windows')
+    repair.add_argument('--source', required=True, type=Path)
+    repair.add_argument('--work-dir', required=True, type=Path)
+    repair.add_argument('--whisper-model', required=True, type=Path)
+    repair.add_argument('--demucs-checkpoint', required=True, type=Path)
+    repair.add_argument('--code', required=True, choices=('dialogue_changed', 'unexpected_vocals'))
+    repair.add_argument('--windows-seconds', required=True, type=json.loads)
     mix = commands.add_parser('mix', help='Add the verified source background to a completed video')
     mix.add_argument('--audio-cache-entry', required=True, type=Path)
     mix.add_argument('--audio-manifest-sha256', required=True, help='Audio identity from the confirmed request')
@@ -45,6 +54,16 @@ def main():
                                          whisper=args.whisper_model, language=args.language,
                                          checkpoint=args.demucs_checkpoint, reviewed_vocals=args.reviewed_vocals,
                                          detect_music=args.auto)
+        elif args.command == 'repair':
+            windows = args.windows_seconds
+            if (not isinstance(windows, list) or len(windows) > 8
+                    or (not windows and args.code != 'dialogue_changed')
+                    or any(not isinstance(w, list) or len(w) != 2
+                           or not all(type(t) in (float, int) and math.isfinite(t) for t in w)
+                           or not 0 <= w[0] < w[1] for w in windows)):
+                raise ValueError('Audio review requires bounded, valid time windows')
+            result = repair_audio(args.source, args.work_dir, whisper=args.whisper_model,
+                                  model=args.demucs_checkpoint, code=args.code, windows=windows)
         else:
             manifest = verified_audio_cache(args.audio_cache_entry)
             video_sha = require_sha256(args.video_sha256)

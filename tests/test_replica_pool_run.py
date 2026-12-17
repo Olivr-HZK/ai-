@@ -1279,3 +1279,303 @@ def test_bgm_off_uses_a_separate_original_upload_after_prior_audio_preparation(r
     with pytest.raises(pool.MultiPersonUnsupported, match='历史去配乐上传回执未知'):
         runner.swap({'path': video}, 'new-row', portraits)
     runner.upload_swap_source.assert_not_called()
+
+
+def test_swap_status_stays_running_during_retrying_and_detects_happywan_fallback():
+    from ua_workflows.replica_swap import swap_fallback_info, swap_model_note, swap_status
+
+    retrying = {
+        'status': 'error', 'retrying': True,
+        'dashboard': {'running': False, 'has_error': True},
+        'segments': [{'index': 1, 'start_s': 0, 'end_s': 10, 'video_file': None}],
+    }
+    assert swap_status(retrying)[0] == 'running'
+    switching = {
+        'status': 'generating', 'retrying': False,
+        'dashboard': {'running': True, 'has_error': True},
+        'segments': [{'index': 1, 'start_s': 0, 'end_s': 10, 'video_file': None}],
+    }
+    assert swap_status(switching)[0] == 'running'
+    terminal = {
+        'status': 'error', 'retrying': False,
+        'dashboard': {'running': False, 'has_error': True},
+        'segments': [{'index': 1, 'start_s': 0, 'end_s': 10, 'video_file': None}],
+    }
+    assert swap_status(terminal)[0] == 'error'
+
+    completed_happywan = {
+        'status': 'prompts_review', 'retrying': False,
+        'video_model': 'seedance25_apiverse',
+        'dashboard': {'running': False, 'has_error': False},
+        'segments': [{'index': 1, 'start_s': 0, 'end_s': 10, 'video_file': 'swap/hw.mp4',
+                      'video_model': 'happywan_apiverse',
+                      'task': {'model': 'happywan_apiverse', 'provider': 'apiverse_happywan'}}],
+    }
+    assert swap_status(completed_happywan)[0] == 'ready'
+    info = swap_fallback_info(completed_happywan)
+    assert info['happywan'] is True
+    assert info['happywan_segments'] == [1]
+    assert 'happywan' in swap_model_note(completed_happywan)
+
+    shared_newer_sd = {
+        'status': 'completed', 'video_model': 'seedance25_apiverse',
+        'final_file': 'swap/new-sd.mp4',
+        'completed_videos': [
+            {'file': 'swap/old-hw.mp4', 'model': 'happywan_apiverse'},
+            {'file': 'swap/new-sd.mp4', 'model': 'seedance25_apiverse'},
+        ],
+        'segments': [{'index': 1, 'start_s': 0, 'end_s': 10, 'video_file': 'swap/new-sd.mp4',
+                      'video_model': 'seedance25_apiverse',
+                      'task': {'model': 'seedance25_apiverse', 'provider': 'apiverse_direct'}}],
+    }
+    assert swap_fallback_info(shared_newer_sd)['happywan'] is False
+    assert swap_model_note(shared_newer_sd) == ''
+
+
+def test_wait_swap_and_verified_segment_handle_happywan_fallback_and_retrying(runner):
+    video, paths, key, checkpoint, state = confirmed_recovery(runner)
+    retrying_state = {**state, 'status': 'generating', 'retrying': True,
+                      'dashboard': {'running': True, 'has_error': True}}
+    runner.api.job.return_value = retrying_state
+    runner.cli.side_effect = pool.CommandFailure(
+        ('status', 'offline-job', '--wait-for', 'swap'), {'state': 'waiting'}, 'diag.json')
+    with pytest.raises(pool.ReplicaError) as exc:
+        runner.wait_swap('offline-job', 'row')
+    assert exc.value.code == 'read_failed'
+    with pytest.raises(RuntimeError, match='原生成尚未完成'):
+        runner.verified_segment('offline-job', 'row', '核对', state=retrying_state)
+
+    ready_happywan = {
+        **state, 'status': 'prompts_review', 'retrying': False,
+        'dashboard': {'running': False, 'has_error': False},
+        'segments': [{'index': 1, 'start_s': 0, 'end_s': 5, 'video_file': 'swap/hw.mp4',
+                      'video_model': 'happywan_apiverse',
+                      'task': {'model': 'happywan_apiverse', 'provider': 'apiverse_happywan'}}],
+    }
+    runner.api.job.return_value = ready_happywan
+    runner.wait_swap('offline-job', 'row')
+    assert runner.swap_audit['happywan_fallback'] is True
+    assert 'happywan_apiverse' in runner.swap_audit['swap_models']
+
+
+def test_selective_swap_waits_through_retrying_and_records_happywan_fallback(runner, tmp_path):
+    source = tmp_path / 'source.mp4'
+    source.write_bytes(b'source')
+    portrait = tmp_path / 'C3.png'
+    portrait.write_bytes(b'portrait')
+    output = tmp_path / 'ready.mp4'
+    output.write_bytes(b'result')
+    checkpoint = pool.Checkpoint(tmp_path / 'selected.json', 'offline')
+    upload_checkpoint = pool.Checkpoint(tmp_path / 'source.json', 'offline')
+    analyzed = {'id': 'task', 'status': 'analysis_review', 'step_states': {'analysis': 'done'},
+                'cast_members': members('female', 'male', 'male'),
+                'segments': [{'index': 1, 'start_s': 0, 'end_s': 10, 'character_ids': ['C3']}]}
+    retrying = {'id': 'task', 'status': 'error', 'retrying': True, 'queue_ticket': 'same-ticket',
+                'dashboard': {'running': False, 'has_error': True},
+                'step_states': {'analysis': 'done'},
+                'cast_members': [
+                    {'source_id': 'C1', 'keep_original': True},
+                    {'source_id': 'C2', 'keep_original': True},
+                    {'source_id': 'C3', 'keep_original': False, 'portrait_file': 'characters/c3.png'},
+                ],
+                'segments': [{'index': 1, 'start_s': 0, 'end_s': 10, 'character_ids': ['C3'], 'video_file': None}]}
+    done_hw = {**retrying, 'status': 'completed', 'retrying': False,
+               'dashboard': {'running': False, 'has_error': False},
+               'segments': [{'index': 1, 'start_s': 0, 'end_s': 10, 'character_ids': ['C3'],
+                             'video_file': 'swap/hw.mp4', 'video_model': 'happywan_apiverse',
+                             'task': {'model': 'happywan_apiverse', 'provider': 'apiverse_happywan'}}]}
+    runner.api.job.side_effect = [analyzed, retrying, done_hw, done_hw]
+
+    def portrait_upload(api, job_id, path, ck, *, source_id, replace):
+        ck.put('portraits', 'task:C3', {'stage': 'portrait_uploaded', 'portrait_file': 'characters/c3.png',
+                                        'identity': {'sha256': sha256_file(path)}})
+
+    def submit(api, job_id, auth, ck, *, replace_source_ids):
+        ck.put('video_swaps', 'task', {'stage': 'confirmed', 'receipt': {'id': 'task', 'queue_ticket': 'same-ticket'},
+                                       'replace_source_ids': ['C3'], 'keep_source_ids': ['C1', 'C2'],
+                                       'portraits': {'C3': 'characters/c3.png'}})
+        return {'ok': True}
+
+    with patch.object(selective, 'upload_many', return_value={'results': [{'ok': True, 'ids': ['task']}]}), \
+         patch.object(selective, 'select_swap_roles'), \
+         patch.object(selective, 'replace_portrait', side_effect=portrait_upload), \
+         patch.object(selective, 'swap_video', side_effect=submit), \
+         patch.object(selective, 'download_segments', return_value=[output]), \
+         patch.object(selective.time, 'sleep'):
+        result = selective.run_selective_swap(
+            runner.api, runner.auth, checkpoint, upload_checkpoint,
+            selected=['C3'], source=source, references=[portrait],
+            prepare_audio=lambda src, digest: src,
+            review=lambda job, roles, refs: {'C3': refs[0]},
+            prepare_references=lambda job, mapping: mapping,
+            deliver_media=Mock(return_value=(output, False)),
+            check_claim=Mock(), languages=[],
+        )
+    assert result['happywan_fallback'] is True
+    assert result['swap_models'] == ['happywan_apiverse']
+
+
+def test_manual_bgm_retry_is_paused_by_default(runner, tmp_path):
+    from scripts import replica_pool_bgm_retry as recovery
+
+    assert recovery.PAUSED is True
+    with pytest.raises(RuntimeError, match='已暂停'):
+        recovery.run(runner, 'recRow1234', tmp_path / 'audio')
+    runner.api.job.assert_not_called()
+    with patch.object(recovery.sys, 'argv', ['replica_pool_bgm_retry.py', 'recRow1234', str(tmp_path / 'audio')]):
+        with pytest.raises(SystemExit) as exited:
+            recovery.main()
+    assert '已暂停' in str(exited.value)
+
+
+def test_happywan_fallback_delivers_completed_with_note_in_ordinary_and_selective_swap(runner, tmp_path):
+    source = tmp_path / 'src.mp4'
+    source.write_bytes(b'source-video')
+    portrait = tmp_path / 'p.png'
+    Image.new('RGB', (400, 400), 'red').save(portrait)
+    out = tmp_path / 'final.mp4'
+    out.write_bytes(b'finished-video')
+
+    # Ordinary swap: _run_row marks 完成 + happywan note
+    row = {'record_id': 'recOrdinary1', 'fields': {
+        '需求名称': '普通换人测试', '需求类型': '替换人物', '需求状态': '已验收', '复刻状态': '未启动',
+        '原视频': [{'file_token': 'tok-v', 'name': 'src.mp4', 'size': source.stat().st_size}],
+        '人物参考图': [{'file_token': 'tok-p', 'name': 'p.png', 'size': portrait.stat().st_size}],
+    }}
+    runner.download = Mock(side_effect=lambda att, dest: source if att['file_token'] == 'tok-v' else portrait)
+    runner.duplicate = Mock(return_value=None)
+    runner.put = Mock()
+    runner.deliver_swap = Mock()
+    def fake_swap(*args, **kwargs):
+        runner.swap_audit['happywan_fallback'] = True
+        return 'job-hw-1234', out, 8.0, 'en', ([('en', out)], ['en（片段+原视频片尾）'])
+    runner.swap = Mock(side_effect=fake_swap)
+    runner.run_row(row)
+    assert '已自动切换 happywan 生成' in runner.deliver_swap.call_args.args[3]
+
+    # Selective swap: run_selected_row marks 完成 + happywan note + saved_generation
+    runner.selective = True
+    runner.deliver_swap.reset_mock()
+    sel_row = {'record_id': 'recSelect01', 'fields': {
+        '需求名称': '指定换人测试', '需求类型': '替换人物', '需求状态': '已验收', '复刻状态': '继续执行',
+        '原视频': [{'file_token': 'tok-v', 'name': 'src.mp4', 'size': source.stat().st_size}],
+        '人物参考图': [{'file_token': 'tok-p', 'name': 'p.png', 'size': portrait.stat().st_size}],
+        pool.ROLE_SELECTION_FIELD: ['C1'],
+    }}
+    browser = Mock()
+    browser.authenticate.return_value = {'account_id': 'offline'}
+    final_receipt = {
+        'job_id': 'job-sel-hw', 'ticket': 'tk-hw', 'segments': [{'index': 1, 'start_s': 0, 'end_s': 8, 'video_file': 'hw.mp4'}],
+        'path': str(out), 'sha256': sha256_file(out), 'bgm_restored': False,
+        'happywan_fallback': True, 'swap_models': ['happywan_apiverse'],
+    }
+    with patch.object(pool.ReplicaAPI, 'configured', return_value=browser), \
+         patch.object(pool, 'run_selective_swap', return_value=final_receipt), \
+         patch.object(pool.subprocess, 'run'):
+        runner.run_selected_row(sel_row, sel_row['fields']['原视频'], [], sel_row['fields']['人物参考图'], [])
+    assert '已自动切换 happywan 生成' in runner.deliver_swap.call_args.args[3]
+    saved_gen = runner.deliver_swap.call_args.kwargs['saved_generation']
+    assert saved_gen['happywan_fallback'] is True
+    assert saved_gen['swap_models'] == ['happywan_apiverse']
+
+
+def test_continue_retires_terminal_failed_swap_when_shared_job_replaced(runner):
+    video, paths, key = setup_swap(runner)
+    runner.save_job(key, {'job_id': 'new-healthy-job', 'swaps': 1, 'retired_job': 'old-failed-job'})
+    own = pool.Checkpoint(runner.dir / 'ck' / 'row167.json', 'offline')
+    own.put('video_swaps', 'old-failed-job', {
+        'stage': 'confirmed', 'portraits': {'C1': 'characters/old.png'},
+        'receipt': {'id': 'old-failed-job', 'queue_ticket': 'tk-old'},
+    })
+    own.put('portrait_roles', 'old-failed-job', ['C1'])
+    own.put('portraits', 'old-failed-job:C1', {'stage': 'portrait_uploaded', 'portrait_file': 'characters/old.png'})
+    old_failed_state = {
+        'id': 'old-failed-job', 'status': 'error', 'last_action': 'videos',
+        'queue_ticket': 'tk-old', 'error': 'fal.ai 深度视频接口连接失败：[Errno 110] Connection timed out',
+        'segments': [{'index': 1, 'start_s': 0, 'end_s': 8, 'video_file': None}],
+    }
+    new_healthy_state = {
+        'id': 'new-healthy-job', 'status': 'completed', 'last_action': 'videos',
+        'step_states': {'analysis': 'done'}, 'cast_members': members('male'),
+        'segments': [{'index': 1, 'start_s': 0, 'end_s': 8, 'video_file': 'other-row.mp4'}],
+    }
+
+    # Without explicit user Continue, mismatch must still be blocked.
+    runner.expected_status = '换人中'
+    runner.api.job.side_effect = lambda jid: old_failed_state if jid == 'old-failed-job' else new_healthy_state
+    with pytest.raises(pool.MultiPersonUnsupported, match='原生成回执与当前任务不一致'):
+        runner.swap({'path': video}, 'row167', paths[:1])
+    assert 'old-failed-job' in pool.Checkpoint(own.path, 'offline').data['video_swaps']
+
+    # If old job is still running or already has a video file, Continue must NOT retire it.
+    runner.expected_status = '继续执行'
+    old_with_video = {**old_failed_state, 'segments': [{'index': 1, 'start_s': 0, 'end_s': 8, 'video_file': 'produced.mp4'}]}
+    runner.api.job.side_effect = lambda jid: old_with_video if jid == 'old-failed-job' else new_healthy_state
+    with pytest.raises(pool.MultiPersonUnsupported, match='原生成回执与当前任务不一致'):
+        runner.swap({'path': video}, 'row167', paths[:1])
+
+    # With explicit Continue and verified terminal error (no video), archive old receipt and run on healthy job.
+    runner.api.job.side_effect = lambda jid: old_failed_state if jid == 'old-failed-job' else new_healthy_state
+    runner.wait_swap = Mock()
+    runner.collect_swap = Mock(return_value='retried-ok')
+    cast_row = {'record_id': 'row167', 'fields': {'复刻状态': '继续执行'}}
+    with patch.object(pool, 'detect_gender', return_value='male'):
+        assert runner.swap({'path': video}, 'row167', paths[:1], cast_row=cast_row) == 'retried-ok'
+    saved = pool.Checkpoint(own.path, 'offline').data
+    assert 'old-failed-job' not in saved.get('video_swaps', {})
+    assert len(saved.get('retired_video_swaps', [])) == 1
+    assert saved['retired_video_swaps'][0]['job_id'] == 'old-failed-job'
+    assert ('swap', 'new-healthy-job', '--yes', '--force-new') in [c.args for c in runner.cli.call_args_list]
+
+
+def test_continue_retires_own_terminal_failed_job_and_uploads_replacement(runner):
+    video, paths, key = setup_swap(runner)
+    runner.save_job(key, {'job_id': 'failed-job-174', 'swaps': 0})
+    own = pool.Checkpoint(runner.dir / 'ck' / 'row174.json', 'offline')
+    own.put('video_swaps', 'failed-job-174', {
+        'stage': 'confirmed', 'portraits': {'C1': 'characters/old.png'},
+        'receipt': {'id': 'failed-job-174', 'queue_ticket': 'tk-174'},
+    })
+    failed_state = {
+        'id': 'failed-job-174', 'status': 'error', 'last_action': 'videos',
+        'step_states': {'analysis': 'done'}, 'queue_ticket': 'tk-174',
+        'error': 'fal.ai 深度视频接口连接失败：[Errno 110] Connection timed out',
+        'segments': [{'index': 1, 'start_s': 0, 'end_s': 8, 'video_file': None}],
+    }
+    fresh_state = {
+        'id': 'fresh-job-174', 'status': 'analysis_review', 'last_action': 'analyze',
+        'step_states': {'analysis': 'done'}, 'cast_members': members('male'),
+        'segments': [{'index': 1, 'start_s': 0, 'end_s': 8, 'video_file': None}],
+    }
+    runner.expected_status = '继续执行'
+    runner.api.job.side_effect = lambda jid: failed_state if jid == 'failed-job-174' else fresh_state
+    runner.upload_swap_source = Mock(return_value='fresh-job-174')
+    runner.wait_swap = Mock()
+    runner.collect_swap = Mock(return_value='fresh-ok')
+    cast_row = {'record_id': 'row174', 'fields': {'复刻状态': '继续执行'}}
+    with patch.object(pool, 'detect_gender', return_value='male'):
+        assert runner.swap({'path': video}, 'row174', paths[:1], cast_row=cast_row) == 'fresh-ok'
+    runner.upload_swap_source.assert_called_once()
+    assert runner.job_state(key)['job_id'] == 'fresh-job-174'
+    assert runner.job_state(key)['retired_job'] == 'failed-job-174'
+    assert ('swap', 'fresh-job-174', '--yes') in [c.args for c in runner.cli.call_args_list]
+
+
+def test_browser_auth_failure_trips_circuit_breaker_without_marking_feishu_manual(runner, tmp_path):
+    runner.selective = True
+    runner.put = Mock()
+    row = {'record_id': 'recSelAuth1', 'fields': {
+        '需求名称': '测试｜换脸180', '需求类型': '替换人物', '需求状态': '已验收', '复刻状态': '未启动',
+        '原视频': [{'file_token': 'tok-v', 'name': 'v.mp4', 'size': 10}],
+        '人物参考图': [{'file_token': 'tok-p', 'name': 'p.png', 'size': 10}],
+        pool.ROLE_SELECTION_FIELD: ['C1'],
+    }}
+    auth_err = pool.ReplicaError('authentication_required', 'Run replica-studio login or configure an authorized HTTP session')
+    with patch.object(pool.ReplicaAPI, 'configured', side_effect=auth_err):
+        assert pool.execute_row(runner, row) == 'browser_auth_wait'
+        assert pool.execute_row(runner, row) == 'browser_auth_wait'
+    runner.put.assert_not_called()
+    assert runner.notify.call_count == 1  # Throttled: only one owner alert during cooldown
+    breaker = json.loads(pool.browser_auth_breaker_path(runner.dir).read_text())
+    assert breaker['code'] == 'authentication_required'
+    assert breaker['until'] > breaker['at']

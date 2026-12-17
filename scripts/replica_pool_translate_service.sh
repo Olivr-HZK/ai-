@@ -10,6 +10,6 @@ sleep 1
 
 while true; do
   .venv/bin/python scripts/replica_pool_run.py --auth-mode browser \
-      --types 替换语言 --run-dir data/replica-pool-translate
+      --types 替换语言 --run-dir data/replica-pool-translate --guard-heartbeat
   sleep 120
 done
