@@ -96,7 +96,7 @@ def fingerprint(fields):
     return hashlib.sha256(json.dumps(values, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def plan_request(row, source, *, allow_missing_date=False):
+def plan_request(row, source, *, allow_missing_date=False, source_field=None):
     f, sf = row['fields'], source['fields']
     links = relation_ids(f.get('关联原素材'))
     if len(links) != 1 or links[0] != source['record_id']:
@@ -111,7 +111,7 @@ def plan_request(row, source, *, allow_missing_date=False):
     origin = f.get('处理来源') or '原素材'
     if origin not in {'原素材', '已有复刻结果'}:
         raise DemandBlocked('处理来源不明确')
-    field = daily.load(daily.CONFIG)['feishu']['attachment_field_name'] if origin == '原素材' else '复刻附件'
+    field = (source_field or daily.load(daily.CONFIG)['feishu']['attachment_field_name']) if origin == '原素材' else '复刻附件'
     files = sf.get(field) or []
     if len(files) != 1:
         raise DemandBlocked('所选处理来源必须有且只有一个明确附件，请先核对原素材')

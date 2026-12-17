@@ -78,6 +78,12 @@ def prepare(target, run_dir, config, source_zips=(), execution_origin='manual'):
         'collection_complete_21_apps': False, 'auto_browser_collection': False,
         'auto_retry_downloads': False, 'replication_trigger': 'manual', 'feishu': config['feishu']}
     if not existing:
+        if config.get('content_safety_policy') is not None:
+            from ua_workflows.social_chat_content_policy import safety_policy_for
+            safety = config['content_safety_policy']
+            if safety != safety_policy_for(safety.get('version')):
+                raise ValueError('Unsupported content safety policy')
+            scope['content_safety_policy'] = json.loads(json.dumps(safety))
         from ua_workflows.social_chat_product_identity import load_default_mapping
         if scope['processing_policy'].get('identity_scope') == 'verified_product_across_os':
             scope['cross_platform_product_mapping'] = load_default_mapping()
@@ -148,6 +154,9 @@ def prepare(target, run_dir, config, source_zips=(), execution_origin='manual'):
 视频实际解码、抽六帧并查看，图片逐原图解码/查看，记录决定、理由、证据哈希；六帧不称完整审听。
 通过项同次按scope固定风格版本打标，合并按展示估值降序取scope.ranking规定的前100条（不足取实际通过数）。'''
     review_steps += '\n本批固定交付范围：' + label(scope['ranking']) + '。展示估值只决定排序和同模板代表；不隐式套用前100/前10%限制。'
+    if scope.get('content_safety_policy'):
+        from ua_workflows.social_chat_content_policy import review_instructions
+        review_steps += '\n' + review_instructions(scope['content_safety_policy'])
     if scope.get('media_orientation_policy'):
         review_steps = review_steps.replace('第一道筛选直接按插件报告中的明确重投标签剔除', '第一道先按原文件显示尺寸剔除横屏、暂缓尺寸未知项，并按插件报告中的明确重投标签剔除')
         review_steps = review_steps.replace('对全部已下载非重投素材做日内向量去重', '对第一道通过的已下载素材做日内向量去重')

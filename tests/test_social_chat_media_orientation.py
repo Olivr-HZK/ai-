@@ -41,6 +41,14 @@ def test_image_exif_orientation_uses_display_geometry(tmp_path):
     assert (r['width'],r['height'])==(16,24)
 
 
+def test_generic_cdn_suffix_uses_verified_native_image_format(tmp_path):
+    path = picture(tmp_path / 'download.jpg', (16, 24)).rename(tmp_path / 'download.image')
+    receipt = orientation.require_non_landscape(path, orientation.sha(path))
+    assert receipt['kind'] == '图片' and receipt['image_format'] == 'JPEG'
+    path.write_text('<html>Documents are not images</html>')
+    assert orientation.inspect_media(path)['status'] == 'unknown'
+
+
 def test_video_rotation_and_sample_aspect_ratio(tmp_path):
     original=movie(tmp_path/'raw.mp4')
     assert orientation.inspect_media(original)['status']=='landscape'

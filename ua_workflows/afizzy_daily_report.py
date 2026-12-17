@@ -95,14 +95,14 @@ def report_competitor_names(base, config, target, groups, client):
     return {'source': route, 'groups': groups, 'sha256': digest(groups)}
 
 
-def aggregate(rows, groups):
+def aggregate(rows, groups, *, weekly=False):
     aliases = product_aliases(groups)
     regions = {product['name']: product.get('region') for product in groups['products']}
     products = defaultdict(list)
     identities = set()
     for row in rows:
         require(row['status'] in BUCKETS, 'Unknown or unfinished funnel status')
-        identity = row['os'], row['ad_id']
+        identity = (row['day'], row['os'], row['ad_id']) if weekly else (row['os'], row['ad_id'])
         require(identity not in identities, 'Duplicate target-day creative identity')
         require(row['os'] in ('iOS', 'Android') and row['ad_id'] and row['app'], 'Missing creative identity')
         identities.add(identity)
@@ -286,7 +286,7 @@ def product_sections(products):
     return sections
 
 
-def build_card(stats, url):
+def build_card(stats, url, *, title=None):
     t = stats['total']
     require(sum(t[k] for k in BUCKETS) == t['new'], 'Funnel does not reconcile')
     require(stats['verified_records'] == t['selected'], 'Selected/verified count mismatch')
@@ -306,7 +306,7 @@ def build_card(stats, url):
     elements += [{'tag':'hr'},{'tag':'action','actions':[{'tag':'button','type':'primary','text':{'tag':'plain_text','content':'查看精选素材'},'url':url}]}]
     day = date.fromisoformat(stats['target_date'])
     card = {'config':{'wide_screen_mode':True,'update_multi':True},
-            'header':{'template':'blue','title':{'tag':'plain_text','content':f"竞品素材日报 · {day.month}月{day.day}日"}},'elements':elements}
+            'header':{'template':'blue','title':{'tag':'plain_text','content':title or f"竞品素材日报 · {day.month}月{day.day}日"}},'elements':elements}
     require('<at' not in json.dumps(card,ensure_ascii=False).lower(), 'Mentions are prohibited')
     return card
 
@@ -369,8 +369,13 @@ def send(base, config, client):
         payload_path = base/'report/payload.json'
         if receipt_path.exists():
             receipt = load(receipt_path)
-            require(receipt['chat_id'] == destination['chat_id'], 'Existing report destination changed')
             require(receipt.get('message_id'), 'Unknown send intent cannot be replayed')
+            if receipt['chat_id'] != destination['chat_id']:
+                snapshot_path = base/'config-snapshot.json'
+                snapshot = load(snapshot_path) if snapshot_path.is_file() else {}
+                saved_setting = snapshot.get('daily_workflow', {}).get('completion_broadcast', {})
+                saved_destination = snapshot.get(saved_setting.get('destination'), {})
+                require(receipt['chat_id'] == saved_destination.get('chat_id'), 'Existing report destination does not match the batch configuration')
             payload = load(payload_path)
             require(digest(payload['card']) == receipt['card_sha256'], 'Sent report payload changed')
             if receipt.get('status') == 'recorded_by_external_api_ack':

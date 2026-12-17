@@ -3,6 +3,22 @@ name: social-chat-browser-daily
 description: 在ua素材项目执行Afizzy 03:00无头日流程或接收手动插件ZIP；按原尺寸、重投、封面和模板去重及内容/语言审核，合格原素材入表核验后发送唯一日报。复刻只在用户明确要求后执行。
 ---
 
+## 2026-12-03 新素材内容筛选（优先于旧内容规则）
+
+2026-12-03 最新规则将内容风险用于标注。原本满足主体、女频、真人排除、尺寸、重投、语言及模板等规则的素材继续入选，使用风险高、中、低与风险待核均不影响入选。
+
+实际检查视频六帧或全部原图，结合画面文字与口播。裸露、带性意味的束缚支配、儿童/低龄角色（如小哈利和小马尔福）和性化暗示分别用 `nudity`、`bdsm`、`minor_related`、`sexualized_content` 的 `present/absent/uncertain` 记录。剧情调性使用 `warm_wholesome=yes/no/uncertain`。前四项任一明确存在为高。其余有不符温暖清水或待核为中。其余为低。普通项圈和服饰需结合情境。年龄依据不足用 `uncertain`。逐条记录实际证据 `content_safety_evidence`、版本 `usage-risk-label-v2` 及全部原件 SHA256 `safety_source_sha256s`。风险检查不更改原内容 `decision`。
+
+视频还要核验 `dynamic_watermark=present/absent/uncertain`。叠加水印在正片中漂移、跳位、反复闪现或改变透明度等，确认后直接标高。记录水印内容、时间点和实际变化。先比对视频分布帧，证据不足时补帧或播放相关原段。固定水印、字幕、普通界面元素、片尾品牌卡或整体切镜不据此标高。无法核清记 `uncertain`，按其他证据标高或中。静态图片标 `absent`，说明静态图不适用。
+
+新批在 scope 固定此规则，已入表的历史结果按原回执读取。新入表先验证选集与原件，输出的 `usage_risk_fields` 是逐条计算的飞书字段计划：
+
+```sh
+scripts/afizzy-python -m ua_workflows.social_chat_content_policy --run-dir "RUN" --output "RUN/content-safety-before-ingestion.json"
+```
+
+写入前使用 `resolve_usage_risk_field(schema)` 核对主表「使用风险」为单选且选项恰为高、中、低。写每条原素材时以 `usage_risk_fields(scope["content_safety_policy"], item)` 生成单选值，并入同一记录的 `fields` 和写入意图。独立读回以原选集重新计算并校验该列。常规与限大小附件上传均传 `review=item["review"]`，完整选集预检核对全部原件哈希；单个附件和缓存 token 校验绑定原文件。没有把握时填写待核依据，计算结果为中；审核缺失先补证据。
+
 **当前定时入口**：北京时间 03:00 在 `replica-listener` 项目新开当天执行会话。04:00、05:00、06:00 从管理会话检查同一批次，有需要就派回当天会话续接。日账保存会话绑定和断点。执行、接管及交付规则见[无头日流程](references/headless-daily.md)。
 
 **2026-11-20当前模板规则优先**：新批固定`previous-day-delivered-cross-platform-v4`。保留11月16日已确认的前日参考范围：仅前一天独立核验已入表的原素材及已核验补入项；读取`load_delivered_history(前日目录, current=row, scope=scope)`，依原回执及附件证据核验。已核实同产品双端合并比较前日模板，日内调用`representatives(records, scope=scope)`仅留同模板最高估值；不再先按os拆组或把系统拼入template_key。保留实际app/app_id/os，交付行的app_name/platform同样支持。已核验本产品前日零入表可建新基线；读取失败、坏哈希、已入表原件缺失或身份冲突仍待核。旧scope版本及旧交付保持原样；历史全部已确认模板库策略仅供其原scope使用。
@@ -22,7 +38,7 @@ description: 在ua素材项目执行Afizzy 03:00无头日流程或接收手动�
 
 **2026-11-04用户内容复核新规则优先**：后续新批按`male-display-female-oriented-no-real-person-v2`：明确真人角色（包括照片/静态图）排除，不以主持口播为前提；女性主体不能靠男性配角放行；男角色不能因女仆等服装被误判为女性。仅有操作手部沿原范围，不因本次反馈新增排除；写实AI/兽人不自动当真人。按[内容规则](references/content-review.md)记录真人存在、主体、男性展示和女频诉求并校验；[用户案例](references/user-feedback-20261104.json)绑定源SHA256，不将个别通过泛化为所有同题材通过。旧scope/交付不迁移，本批11项另留人工修订记录，模板待核暂不处理。
 
-**2026-11-04用户新增飞书播报授权**：本机05:00无头日任务在原素材入表独立核验后，向配置中的既有霍振堃测试群发送唯一结束日报，再结束。日报顶部列目标日上新总数、各道筛选/封面及模板去重剔除数、失败/待处理和实际入表数；下方按竞品列同样明细，同竞品iOS/Android只在播报展示上合并。使用[无头日流程](references/headless-daily.md)中的`ua_workflows.afizzy_daily_report`，由真实阶段证据生成，原scope/日期/去重与表身份不因展示合并改变；不发启动通知、不@全体、不自动复刻。该新授权优先于下文和旧scope关于不发群播报的说明，其他历史批次不补发。
+**当前飞书播报**：本机 03:00 无头日任务在原素材入表独立核验后，由广告之神向「afizzy素材讨论」发送一次正式日报。日报列目标日总上新、实际入表和逐竞品明细，同竞品 iOS/Android 只在播报中合并。按[无头日流程](references/headless-daily.md)使用 `ua_workflows.afizzy_daily_report`，沿同批发送意图和回执防重。
 
 ## 本机每日全流程
 

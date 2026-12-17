@@ -104,6 +104,8 @@ def prepare(target, run_dir, config, execution_origin="manual", source_zips=()):
     scope['ranking'] = ranking_rule(config.get('ranking'))
     if config.get('content_review_policy') is not None:
         scope['content_review_policy'] = config['content_review_policy']
+    if config.get('content_safety_policy') is not None:
+        scope['content_safety_policy'] = config['content_safety_policy']
     if config.get('style_tagging') is not None:
         scope['style_tagging'] = config['style_tagging']
     if config.get('collection_mode'):
@@ -127,6 +129,10 @@ def prepare(target, run_dir, config, execution_origin="manual", source_zips=()):
         else:
             scope.pop('ranking', None)
         # An old scope remains pinned to its original review policy on resume.
+        if 'content_safety_policy' in previous:
+            scope['content_safety_policy'] = previous['content_safety_policy']
+        else:
+            scope.pop('content_safety_policy', None)
         if 'content_review_policy' not in previous:
             scope.pop('content_review_policy', None)
         else:
@@ -143,6 +149,11 @@ def prepare(target, run_dir, config, execution_origin="manual", source_zips=()):
     if run_dir.exists() and any(p.name != 'runtime' for p in run_dir.iterdir()):
         raise ValueError('Run directory must be empty or an existing matching run.')
     from ua_workflows.social_chat_content_policy import policy_for
+    if scope.get('content_safety_policy') is not None:
+        from ua_workflows.social_chat_content_policy import safety_policy_for
+        safety = scope['content_safety_policy']
+        if safety != safety_policy_for(safety.get('version')):
+            raise ValueError('Unsupported content safety policy')
     policy = scope.get('content_review_policy')
     if policy is not None and policy != policy_for(policy.get('version')):
         raise ValueError('Unsupported content review policy')
@@ -177,6 +188,9 @@ def prepare(target, run_dir, config, execution_origin="manual", source_zips=()):
     else:
         content_rule = '按本批原规则排除真人口播。'
     style = scope.get('style_tagging')
+    if scope.get('content_safety_policy'):
+        from ua_workflows.social_chat_content_policy import review_instructions
+        content_rule += '\n' + review_instructions(scope['content_safety_policy'])
     style_naming = ('仅使用一个风格标签字段，地域审美与画面风格组合命名；古装是题材，写入style_reason，不作风格选项。'
                     '地域审美无法判断但画法明确时可用数字插画或3D角色，不强行猜国家。厚涂旧标签须实际复核后区分，不批量映射。'
                     if style and style['version'] == 'character-style-v2'
@@ -566,7 +580,8 @@ def main():
             result = prepare_queue(scope['target_date'], args.media_index, args.embedding_cache,
                                    run_dir / 'pre-review/plan.json', scope['processing_policy'], args.history_vector_pack,
                                    orientation_policy=scope.get('media_orientation_policy'),
-                                   product_mapping=scope.get('cross_platform_product_mapping'))
+                                   product_mapping=scope.get('cross_platform_product_mapping'),
+                                   content_safety_policy=scope.get('content_safety_policy'))
         elif args.command == 'provision':
             result = provision(config, Feishu()) if args.apply else {'status': 'dry_run', 'url': table_url(config), 'fields': FIELDS}
         else:

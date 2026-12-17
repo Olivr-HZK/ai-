@@ -14,6 +14,9 @@ from pathlib import Path
 from ua_workflows import social_chat_browser_daily as daily
 from ua_workflows import social_chat_mixed_window as window
 from ua_workflows.social_chat_attachments import DEFAULT_ATTACHMENT_FIELD, LEGACY_ATTACHMENT_FIELDS, configured_name, resolve_field
+from ua_workflows.social_chat_content_policy import (
+    USAGE_RISK_FIELD, resolve_usage_risk_field, usage_risk_fields, uses_risk_labels,
+)
 
 EXTRA_FIELDS = [('素材类型', 3), ('图片链接', 15), (DEFAULT_ATTACHMENT_FIELD, 17), ('风格标签', 4)]
 
@@ -67,11 +70,13 @@ def fields(selection, card):
             url = next((x.get('href') if isinstance(x, dict) else x for x in externals if 'youtu' in str(x)), None)
         common['视频链接'] = {'text': '查看视频来源', 'link': url} if url else None
     common[selection.get('attachment_field', DEFAULT_ATTACHMENT_FIELD)] = []
+    common.update(usage_risk_fields(selection.get('content_safety_policy'), card))
     return common
 
 def verify(rows, desired, attachment_field=DEFAULT_ATTACHMENT_FIELD):
     by_key = {}
     kinds = dict(daily.FIELDS + EXTRA_FIELDS + [(n, 17) for n in LEGACY_ATTACHMENT_FIELDS] + [(attachment_field, 17)])
+    kinds[USAGE_RISK_FIELD] = 3
     for row in rows:
         key = daily.text_field(row['fields'].get('唯一键'))
         if key:
@@ -142,11 +147,13 @@ def upload(client, config, path, name):
     return upload_media(client, config, path, name)['file_token']
 
 
-def upload_selected(client, config, path, *, target_date, sequence, advertiser, source_sha256, cache, part=None):
+def upload_selected(client, config, path, *, target_date, sequence, advertiser, source_sha256, cache, part=None, review=None):
     """Reusable by plugin handoff and mixed daily delivery; cache includes the filename."""
     from ua_workflows.social_chat_media_names import media_filename
     path = Path(path)
     window.require(window.sha(path) == source_sha256, 'Media changed before upload')
+    from ua_workflows.social_chat_content_policy import require_safe_admission
+    require_safe_admission(config.get('content_safety_policy'), review, [source_sha256], allow_subset=True)
     from ua_workflows.social_chat_media_orientation import require_non_landscape
     orientation = require_non_landscape(path, source_sha256)
     name = media_filename(target_date, sequence, advertiser, path.suffix, part)
@@ -220,6 +227,11 @@ def delivery(base, result, candidates):
 def sync(run_dir, config, client=None, apply=False):
     base = Path(run_dir).resolve()
     result = window.select(base, config)  # Always revalidate actual evidence.
+    from ua_workflows.social_chat_content_policy import validate_selection_safety
+    policy = config.get('content_safety_policy')
+    validate_selection_safety(policy, result)
+    if uses_risk_labels(policy):
+        result['content_safety_policy'] = policy
     from ua_workflows.social_chat_media_orientation import inspect_media
     orientation_checks = []
     for card in result['items']:
@@ -231,7 +243,10 @@ def sync(run_dir, config, client=None, apply=False):
                    'Landscape or unverified media dimensions before ingestion')
     if apply:
         client = client or daily.Feishu()
-        attachment_field = resolve_field(config, client.listing(daily.table_route(config) + '/fields'))['field_name']
+        schema = client.listing(daily.table_route(config) + '/fields')
+        attachment_field = resolve_field(config, schema)['field_name']
+        if uses_risk_labels(policy):
+            resolve_usage_risk_field(schema)
     else:
         attachment_field = configured_name(config)
     result['attachment_field'] = attachment_field
@@ -271,7 +286,8 @@ def sync(run_dir, config, client=None, apply=False):
         tokens = []
         for n, (path, digest, ext) in enumerate(sources, 1):
             named = upload_selected(client, config, path, target_date=result['target_date'], sequence=sequence,
-                advertiser=card['app_name'], source_sha256=digest, cache=cache, part=n if len(sources) > 1 else None)
+                advertiser=card['app_name'], source_sha256=digest, cache=cache, part=n if len(sources) > 1 else None,
+                review=card.get('review'))
             daily.save(receipt_path, cache)
             named_attachments.setdefault(f['唯一键'], []).append(named)
             tokens.append({'file_token': named['file_token']})

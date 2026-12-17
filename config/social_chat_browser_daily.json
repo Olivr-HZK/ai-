@@ -140,6 +140,12 @@
     "mention_all": false,
     "event": "after_verified_bitable_sync"
   },
+  "afizzy_completion_report": {
+    "enabled": true,
+    "chat_name": "afizzy素材讨论",
+    "chat_id": "oc_0c2506fd0a2b74e3800fb4141646e3c7",
+    "mention_all": false
+  },
   "media_types": [
     "视频",
     "图片"
@@ -214,7 +220,7 @@
       "enabled": true,
       "version": "afizzy-product-funnel-v1",
       "layout": "minimal-v4",
-      "destination": "crawl_completion_report",
+      "destination": "afizzy_completion_report",
       "product_groups": "config/afizzy_report_products.json",
       "competitor_names": {
         "table_id": "tbl1a2B8y3Ig6clU",
@@ -267,5 +273,15 @@
     "mixed_images": "exclude_landscape_images_keep_other_originals",
     "evidence": "source_sha256_size_probe_or_decoded_dimensions",
     "history": "new_screening_scopes_only"
+  },
+  "content_safety_policy": {
+    "version": "usage-risk-label-v2",
+    "field": "使用风险",
+    "levels": [
+      "高",
+      "中",
+      "低"
+    ],
+    "evidence": "source_sha256_bound_visual_text_audio"
   }
 }

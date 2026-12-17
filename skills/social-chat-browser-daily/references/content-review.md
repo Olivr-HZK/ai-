@@ -1,5 +1,22 @@
 # 内容审核与风格打标
 
+
+## 2026-12-03 新素材内容筛选（优先于旧内容规则）
+
+2026-12-03 最新规则将内容风险用于标注。原本满足主体、女频、真人排除、尺寸、重投、语言及模板等规则的素材继续入选，使用风险高、中、低与风险待核均不影响入选。
+
+实际检查视频六帧或全部原图，结合画面文字与口播。裸露、带性意味的束缚支配、儿童/低龄角色（如小哈利和小马尔福）和性化暗示分别用 `nudity`、`bdsm`、`minor_related`、`sexualized_content` 的 `present/absent/uncertain` 记录。剧情调性使用 `warm_wholesome=yes/no/uncertain`。前四项任一明确存在为高。其余有不符温暖清水或待核为中。其余为低。普通项圈和服饰需结合情境。年龄依据不足用 `uncertain`。逐条记录实际证据 `content_safety_evidence`、版本 `usage-risk-label-v2` 及全部原件 SHA256 `safety_source_sha256s`。风险检查不更改原内容 `decision`。
+
+视频还要核验 `dynamic_watermark=present/absent/uncertain`。叠加水印在正片中漂移、跳位、反复闪现或改变透明度等，确认后直接标高。记录水印内容、时间点和实际变化。先比对视频分布帧，证据不足时补帧或播放相关原段。固定水印、字幕、普通界面元素、片尾品牌卡或整体切镜不据此标高。无法核清记 `uncertain`，按其他证据标高或中。静态图片标 `absent`，说明静态图不适用。
+
+新批在 scope 固定此规则，已入表的历史结果按原回执读取。新入表先验证选集与原件，输出的 `usage_risk_fields` 是逐条计算的飞书字段计划：
+
+```sh
+scripts/afizzy-python -m ua_workflows.social_chat_content_policy --run-dir "RUN" --output "RUN/content-safety-before-ingestion.json"
+```
+
+写入前使用 `resolve_usage_risk_field(schema)` 核对主表「使用风险」为单选且选项恰为高、中、低。写每条原素材时以 `usage_risk_fields(scope["content_safety_policy"], item)` 生成单选值，并入同一记录的 `fields` 和写入意图。独立读回以原选集重新计算并校验该列。常规与限大小附件上传均传 `review=item["review"]`，完整选集预检核对全部原件哈希；单个附件和缓存 token 校验绑定原文件。没有把握时填写待核依据，计算结果为中；审核缺失先补证据。
+
 **2026-11-20当前模板规则优先**：新批固定`previous-day-delivered-cross-platform-v4`。保留11月16日已确认的前日参考范围：仅前一天独立核验已入表的原素材及已核验补入项；读取`load_delivered_history(前日目录, current=row, scope=scope)`，依原回执及附件证据核验。已核实同产品双端合并比较前日模板，日内调用`representatives(records, scope=scope)`仅留同模板最高估值；不再先按os拆组或把系统拼入template_key。保留实际app/app_id/os，交付行的app_name/platform同样支持。已核验本产品前日零入表可建新基线；读取失败、坏哈希、已入表原件缺失或身份冲突仍待核。旧scope版本及旧交付保持原样；历史全部已确认模板库策略仅供其原scope使用。
 
 

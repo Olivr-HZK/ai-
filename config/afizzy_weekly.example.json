@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "workflow_id": "afizzy-weekly-tool",
+  "enabled": false,
+  "timezone": "Asia/Shanghai",
+  "scheduled_time": "07:00",
+  "check_times": ["08:00", "09:00", "10:00"],
+  "first_execution_date": null,
+  "window_policy": "preset_relative_30_days",
+  "sort_mode": "estimate-full",
+  "preset_key": "weekly_tool",
+  "preset_filter_sha256": null,
+  "clip_model_fingerprint": null,
+  "approved_baseline_batch": null,
+  "feishu": null,
+  "report_channels": [],
+  "report_destination_sha256": {}
+}

@@ -1,4 +1,6 @@
 """Visible UI preparation shared by the independent browser collector."""
+import hashlib
+import json
 import re
 import time
 
@@ -6,7 +8,8 @@ PRESETS = (
     {'key': 'game', 'category': '游戏', 'group': r'^(?:预设)?快捷操作\s*[⌃⌄↑↓^]*$', 'preset': 'afizzy竞品游戏'},
     {'key': 'tool', 'category': '工具', 'group': r'^(?:afizzy\s*)?快捷操作\s*[⌃⌄↑↓^]*$', 'preset': 'afizzy竞品'},
 )
-AVAILABLE_PRESETS = (
+WEEKLY_PRESET = {**PRESETS[1], "key": "weekly_tool", "preset": "afizzy周采集工具"}
+DAILY_PRESETS = (
     *PRESETS,
     *(
         {**PRESETS[1], 'key': f'tool{number}', 'preset': f'afizzy竞品{number}'}
@@ -14,11 +17,15 @@ AVAILABLE_PRESETS = (
     ),
 )
 
+AVAILABLE_PRESETS = (*DAILY_PRESETS, WEEKLY_PRESET)
+
 
 def selected_presets(keys=None):
     keys=list(keys or [p['key'] for p in PRESETS])
     if not keys or len(keys)!=len(set(keys)) or not set(keys)<={p['key'] for p in AVAILABLE_PRESETS}:
         raise ValueError('Unknown or duplicate preset range')
+    if WEEKLY_PRESET['key'] in keys and keys != [WEEKLY_PRESET['key']]:
+        raise ValueError('周采集只能使用唯一独立预设')
     return [dict(p) for p in AVAILABLE_PRESETS if p['key'] in keys]
 
 
@@ -63,6 +70,32 @@ def selected(locator):
         if([...p.classList].some(c=>/^(active|selected|ant-tabs-tab-active|text-blue-(500|600|700))$/.test(c)))return true;
       }return false;
     }''')
+
+
+def preset_filter_digest(context, dates):
+    """Hash the visible filters, excluding the approved date controls."""
+    values = {date for date in dates if date}
+    values |= {date.replace('-', '/') for date in values}
+    date_label = re.compile(r'^(?:time_range|开始日期|结束日期|start date|end date)$', re.I)
+    shortcut = re.compile(r'^(?:7天|30天|90天|365天|近[一1]年|一年|自定义)$')
+    inputs = [item for item in context['inputs'] if not date_label.fullmatch(item['label'])]
+    selected = [item for item in context['selected']
+                if not date_label.fullmatch(item.get('label', '')) and not shortcut.fullmatch(item['text'])]
+    def mask(item):
+        for value in values:
+            item = item.replace(value, '<date>')
+        return item
+    frozen = {**context, 'inputs': inputs, 'selected': selected,
+              'query': [[key, mask(value) if re.search(r'date|time', key, re.I) else value]
+                        for key, value in context['query']]}
+    return hashlib.sha256(json.dumps(frozen, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def verified_sort(scan, mode):
+    if mode == 'estimate-full':
+        sort = scan.get('sortState') or {}
+        return sort.get('status') == 'other-sort' and sort.get('selectedLabel') == '展示估值'
+    return mode == 'newest' and scan.get('newestFirst') is True
 
 
 class PresetUI:
@@ -147,53 +180,142 @@ class PresetUI:
         if confirm:self.safe();confirm.click()
         self.wait(lambda:self.read_dates()==[value,value],'指定日期读回')
 
-    def prepare(self, preset, value, evidence):
-        self.safe();self.page.screenshot(path=str(evidence/'before.png'),full_page=True)
+    def apply_preset(self, preset):
+        self.safe()
         self.category(preset['category'])
         before=self.bridge.call('context',self.tab_id)
-        try:item=unique_visible(exact(self.page,preset['preset']),'快捷预设'+preset['preset'],True)
-        except PreparationError:item=None
+        weekly = preset == WEEKLY_PRESET
+        label = (lambda root: root.get_by_text(preset['preset'], exact=True)) if weekly else (lambda root: exact(root, preset['preset']))
+        def exact_weekly(locator):
+            nodes = [node for node in locator.all() if node.is_visible()]
+            if len(nodes) > 1:
+                raise PreparationError('周预设在同一快捷入口有多个同名可见条目')
+            return nodes[0] if nodes else None
+
+        def find_item(root, description):
+            if weekly:
+                return exact_weekly(label(root))
+            return unique_visible(label(root), description, True)
+        if weekly:
+            item = find_item(self.page, '快捷预设')
+        else:
+            try:item = find_item(self.page, '快捷预设')
+            except PreparationError:item=None
         if item is None:
             group_selector=self.selectors.get('group_'+preset['key'])
             group=unique_visible(self.page.locator(group_selector) if group_selector else self.page.get_by_text(re.compile(preset['group'],re.I)),'快捷操作分组')
             self.safe();group.click()
             def menu_item():
                 menus=self.page.locator('[role="menu"],.ant-dropdown-menu')
+                if weekly:
+                    # The site mirrors menu items as shortcut chips. Only an
+                    # item inside the opened menu represents the saved entry.
+                    return exact_weekly(self.page.locator('[role="menuitem"]').get_by_text(preset['preset'], exact=True))
                 try:
-                    scoped=unique_visible(exact(menus,preset['preset']),'菜单内对应快捷预设',True)
+                    scoped=find_item(menus,'菜单内对应快捷预设')
                     if scoped:return scoped
                     if any(m.is_visible() for m in menus.all()):return None
-                    return unique_visible(exact(self.page,preset['preset']),'快捷预设',True)
+                    return find_item(self.page,'快捷预设')
                 except PreparationError:return None
             item=self.wait(menu_item,'对应快捷预设菜单出现')
         self.safe();item.click()
         # Observe an applied preset, not merely a successful click return.
-        after=self.wait(lambda: self._preset_changed(before,item),'预设生效')
-        self.set_date(value)
-        newest=unique_visible(exact(self.page,'最新创意'),'最新创意排序')
-        self.safe();newest.click()
+        after=self.wait(lambda: self._preset_changed(before,item, check_selected=not weekly),'预设生效')
+        return after
+
+    def inspect_weekly(self, evidence):
+        self.page.screenshot(path=str(evidence / 'before.png'), full_page=True)
+        observation = self.apply_preset(WEEKLY_PRESET)
+        dates = self.read_dates()
+        context = self.bridge.call('context', self.tab_id)
+        scan = self.bridge.call('scan', self.tab_id)
+        self.page.screenshot(path=str(evidence / 'observed.png'), full_page=True)
+        return {'preset': WEEKLY_PRESET['preset'], 'category': WEEKLY_PRESET['category'],
+                'dates': dates, 'newestFirst': scan.get('newestFirst') is True,
+                'sort_state': scan.get('sortState'),
+                'preset_filter_sha256': preset_filter_digest(context, dates),
+                'preset_observation': observation, 'visible_filters': context}
+
+    def prepare(self, preset, value, evidence, *, approved_filter_sha256=None, sort_mode='newest', use_preset_dates=False):
+        self.page.screenshot(path=str(evidence / 'before.png'), full_page=True)
+        after = self.apply_preset(preset)
+        weekly = preset == WEEKLY_PRESET
+        preset_filter = None
+        preset_date_evidence = None
+        if weekly:
+            context = self.bridge.call('context', self.tab_id)
+            preset_filter = preset_filter_digest(context, self.read_dates())
+            if use_preset_dates:
+                preset_date_evidence = self.read_preset_dates()
+                if preset_date_evidence != {'range_option': '30', 'custom_dates': ['', '']}:
+                    raise PreparationError('应用周预设后未读回 30 天及空的自定义日期框')
+            if approved_filter_sha256 != preset_filter:
+                raise PreparationError('周预设实际筛选快照未获批准或已变化')
+            if sort_mode == 'estimate-full':
+                self.wait(lambda: verified_sort(self.bridge.call('scan', self.tab_id), sort_mode),
+                          '已保存周预设排序读回')
+        if not use_preset_dates:
+            self.set_date(value)
+        expected_dates = preset_date_evidence['custom_dates'] if use_preset_dates else [value,value]
+        if weekly:
+            def read_sort():
+                return self.bridge.call('scan', self.tab_id)
+            if sort_mode == 'estimate-full' and not use_preset_dates and not verified_sort(read_sort(), sort_mode):
+                # The custom date picker resets the toolbar ordering. Restore
+                # the approved preset ordering without editing the saved preset.
+                toolbar = self.page.locator('.cursor-pointer.whitespace-nowrap')
+                estimate = unique_visible(toolbar.get_by_text('展示估值', exact=True), '展示估值排序')
+                self.safe()
+                estimate.click()
+            self.wait(lambda: verified_sort(read_sort(), sort_mode), '周预设排序读回')
+        else:
+            newest=unique_visible(exact(self.page,'最新创意'),'最新创意排序')
+            self.safe();newest.click()
         fingerprint=None;stable_since=0
         def stable_scan():
             nonlocal fingerprint,stable_since
-            if self.read_dates()!=[value,value] or any(n.is_visible() for n in self.page.locator('.ant-spin-spinning,.ant-skeleton,[aria-busy="true"]').all()):
+            if self.read_dates()!=expected_dates or any(n.is_visible() for n in self.page.locator('.ant-spin-spinning,.ant-skeleton,[aria-busy="true"]').all()):
                 fingerprint=None;stable_since=0;return None
             try:
                 scan=self.bridge.call('scan',self.tab_id)
             except Exception:
                 return None
-            if not (scan.get('newestFirst') and scan.get('cardKeys') and all(scan['cardKeys'])):
+            marker = None
+            if weekly and scan.get('cardKeys') == []:
+                messages = self.page.get_by_text(re.compile(r'^(暂无数据|暂无创意|No data)$')).all()
+                markers = {node.inner_text().strip() for node in messages if node.is_visible()}
+                pagination = self.page.locator('.ant-pagination').all()
+                last = (not any(node.is_visible() for node in pagination)
+                        or not self.bridge.call('pagination', self.tab_id).get('hasNext'))
+                if len(markers) == 1 and last:
+                    marker = markers.pop()
+            if not (verified_sort(scan, sort_mode) and (marker or scan.get('cardKeys') and all(scan['cardKeys']))):
                 fingerprint=None;stable_since=0;return None
-            key=(scan['pageNumber'],tuple(scan['cardKeys']))
+            key=(scan['pageNumber'],tuple(scan['cardKeys']),marker)
             if key!=fingerprint:fingerprint=key;stable_since=time.monotonic();return None
-            return scan if time.monotonic()-stable_since>=2 else None
+            return {**scan, 'empty_marker': marker} if time.monotonic()-stable_since>=2 else None
         second=self.wait(stable_scan,'列表及最新创意排序稳定')
         self.category(preset['category'])
-        if self.read_dates()!=[value,value]:raise PreparationError('启动前日期发生变化')
+        if self.read_dates()!=expected_dates or use_preset_dates and self.read_preset_dates()!=preset_date_evidence:
+            raise PreparationError('启动前日期发生变化')
         self.page.screenshot(path=str(evidence/'prepared.png'),full_page=True)
-        return {'category':preset['category'],'preset':preset['preset'],'date_start':value,'date_end':value,'newestFirst':True,'pageNumber':second['pageNumber'],'cardKeys':second['cardKeys'],'preset_observation':after}
+        if weekly and preset_filter_digest(self.bridge.call('context', self.tab_id), expected_dates) != preset_filter:
+            raise PreparationError('覆盖日期后，周预设其他筛选条件变化')
+        proof = {'category':preset['category'],'preset':preset['preset'],'date_start':expected_dates[0],'date_end':expected_dates[1],'newestFirst':second.get('newestFirst') is True,'pageNumber':second['pageNumber'],'cardKeys':second['cardKeys'],'preset_observation':after}
+        if weekly:
+            proof.update(filter_sha256=preset_filter, verified_empty=bool(second['empty_marker']),
+                         empty_marker=second['empty_marker'], sort_mode=sort_mode, sort_state=second.get('sortState'))
+            if use_preset_dates:
+                proof['preset_dates'] = preset_date_evidence
+        return proof
 
-    def _preset_changed(self,before,item):
+    def read_preset_dates(self):
+        context = self.bridge.call('context', self.tab_id)
+        selected = [v['value'] for v in context['inputs'] if v.get('label') == 'time_range' and v.get('checked') is True]
+        return {'range_option': selected[0] if len(selected)==1 else None, 'custom_dates': self.read_dates()}
+
+    def _preset_changed(self,before,item, *, check_selected=True):
         after=self.bridge.call('context',self.tab_id)
         if after!=before:return 'visible-filter-context-changed'
-        if selected(item):return 'preset-control-selected'
+        if check_selected and item.is_visible() and selected(item):return 'preset-control-selected'
         return None

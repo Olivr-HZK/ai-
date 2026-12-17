@@ -93,6 +93,39 @@ def _components(rows, vectors, threshold):
     return list(clusters.values()), similarity
 
 
+def cluster_covers(today, history, vectors, threshold):
+    """Apply the same CLIP grouping to explicitly scoped current and historical media."""
+    all_groups, hist_groups = defaultdict(list), defaultdict(list)
+    for row in today: all_groups[row['group']].append(row)
+    for row in history: hist_groups[row['group']].append(row)
+    outcomes, survivors = {}, []
+    for identity, rows in sorted(all_groups.items()):
+        rows.sort(key=lambda r: (-r['value'], r['id']))
+        components, similarity = _components(rows, vectors, threshold)
+        reps = []
+        for members in components:
+            best = min(members, key=lambda i: (-rows[i]['value'], rows[i]['id']))
+            reps.append(rows[best])
+            for i in members:
+                outcomes[rows[i]['id']] = {'status': 'review_pending' if i == best else 'intraday_removed',
+                    'representative': rows[best]['id'], 'similarity_to_representative': float(similarity[i, best])}
+        hist = sorted(hist_groups[identity], key=lambda r: (r['day'], r['id']))
+        nodes = reps + hist
+        components, similarity = _components(nodes, vectors, threshold)
+        for members in components:
+            historical = [i for i in members if i >= len(reps)]
+            for i in members:
+                if i >= len(reps): continue
+                if historical:
+                    match = max(historical, key=lambda j: similarity[i, j])
+                    outcomes[nodes[i]['id']] = {'status': 'crossday_removed', 'historical_match': nodes[match]['id'],
+                        'matched_date': nodes[match]['day'], 'similarity': float(similarity[i, match]),
+                        'direct': bool(similarity[i, match] >= threshold)}
+                else:
+                    survivors.append(nodes[i])
+    return outcomes, survivors
+
+
 def plan(target, records, vectors, policy=None, product_mapping=None):
     """Inputs are ledger-checked local media; existing content decisions are ignored."""
     policy = validate_policy(policy or POLICY)
@@ -131,34 +164,7 @@ def plan(target, records, vectors, policy=None, product_mapping=None):
         (today if age == 0 else history).append(dict(row, group=identity))
         if age:
             coverage.add(row['day'])
-    all_groups, hist_groups = defaultdict(list), defaultdict(list)
-    for row in today: all_groups[row['group']].append(row)
-    for row in history: hist_groups[row['group']].append(row)
-    outcomes, survivors = {}, []
-    for identity, rows in sorted(all_groups.items()):
-        rows.sort(key=lambda r: (-r['value'], r['id']))
-        components, similarity = _components(rows, vectors, policy['threshold'])
-        reps = []
-        for members in components:
-            best = min(members, key=lambda i: (-rows[i]['value'], rows[i]['id']))
-            reps.append(rows[best])
-            for i in members:
-                outcomes[rows[i]['id']] = {'status': 'review_pending' if i == best else 'intraday_removed',
-                    'representative': rows[best]['id'], 'similarity_to_representative': float(similarity[i, best])}
-        hist = sorted(hist_groups[identity], key=lambda r: (r['day'], r['id']))
-        nodes = reps + hist
-        components, similarity = _components(nodes, vectors, policy['threshold'])
-        for members in components:
-            historical = [i for i in members if i >= len(reps)]
-            for i in members:
-                if i >= len(reps): continue
-                if historical:
-                    match = max(historical, key=lambda j: similarity[i, j])
-                    outcomes[nodes[i]['id']] = {'status': 'crossday_removed', 'historical_match': nodes[match]['id'],
-                        'matched_date': nodes[match]['day'], 'similarity': float(similarity[i, match]),
-                        'direct': bool(similarity[i, match] >= policy['threshold'])}
-                else:
-                    survivors.append(nodes[i])
+    outcomes, survivors = cluster_covers(today, history, vectors, policy['threshold'])
     counts = dict(Counter(o['status'] for o in outcomes.values()))
     missing = [(today_date - timedelta(days=i)).isoformat() for i in range(1, 8)
                if (today_date - timedelta(days=i)).isoformat() not in coverage]
@@ -171,7 +177,12 @@ def plan(target, records, vectors, policy=None, product_mapping=None):
             'review_certified': False}
 
 
-def prepare_queue(target, index, cache, output, policy=None, history_vector_pack=None, orientation_policy=None, product_mapping=None):
+def prepare_queue(target, index, cache, output, policy=None, history_vector_pack=None, orientation_policy=None,
+                  product_mapping=None, content_safety_policy=None):
+    if content_safety_policy is not None:
+        from ua_workflows.social_chat_content_policy import safety_policy_for
+        if content_safety_policy != safety_policy_for(content_safety_policy.get('version')):
+            raise ValueError('Unsupported content safety policy')
     policy = validate_policy(policy or POLICY)
     if policy == POLICY and product_mapping is None:
         from ua_workflows.social_chat_product_identity import load_default_mapping
@@ -225,6 +236,8 @@ def prepare_queue(target, index, cache, output, policy=None, history_vector_pack
         history_receipt = {'sha256':sha(history_vector_pack),'source_records':bundle['manifest']['records'],
                            'source_vectors':bundle['manifest']['vectors'],'images_required':False}
     result = plan(target, records, vectors, policy, product_mapping)
+    if content_safety_policy is not None:
+        result['content_safety_policy'] = content_safety_policy
     if orientation_decisions is not None:
         result['media_orientation_filter'] = {'policy': orientation_policy,
             'counts': dict(Counter(d['status'] for d in orientation_decisions.values())),
@@ -253,6 +266,11 @@ def prepare_queue(target, index, cache, output, policy=None, history_vector_pack
             evidence_action = 'extract_one_six_frame_set' if row['kind'] == '视频' else 'view_all_original_images'
         row['joint_review'] = {'status': 'pending', 'evidence_action': evidence_action,
                                'content': None, 'template': None, 'style': None}
+        if content_safety_policy is not None:
+            from ua_workflows.social_chat_content_policy import safety_checks_for
+            row['joint_review']['content_safety'] = {'status':'pending', 'policy_version':content_safety_policy['version'],
+                                                     'required_checks':list(safety_checks_for(content_safety_policy)),
+                                                     'source_hash_binding_required':True}
         for field in ('review', 'decision', 'review_reason', 'previous_top100'):
             row.pop(field, None)
     result['index_sha256'] = sha(index)

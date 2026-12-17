@@ -17,11 +17,22 @@ from ua_workflows.replica_studio_api import save_private
 
 
 def main(role):
-    if role not in ('bridge', 'watcher'):
+    if role not in ('bridge', 'watcher', 'weekly-watcher'):
         raise ValueError('Unknown service role')
     dep = DATA_DIR / 'deployment'
     run = DATA_DIR / 'replica-main-table-worker'
     setting = dep / 'replica-main-table.json'
+    if role == 'weekly-watcher':
+        run = DATA_DIR / 'replica-weekly-table-worker'
+        setting = dep / 'replica-weekly-table.json'
+        from ua_workflows.replica_main_table import config
+        from ua_workflows.replica_weekly_table import context
+        weekly = config(setting)
+        if not context(weekly) or weekly.get('watcher_enabled') is not True:
+            raise ValueError('Weekly watcher requires independent approved settings')
+        shared = json.loads((dep / 'replica-main-table.json').read_text())
+        if weekly['expected_account'] != shared.get('expected_account'):
+            raise ValueError('Weekly watcher must use the existing authorized bridge account')
     expected = json.loads(setting.read_text()).get('expected_account')
     if not expected:
         raise ValueError('An explicit expected account is required')
@@ -29,7 +40,7 @@ def main(role):
     login_attempted = False
     while True:
         try:
-            if role == 'watcher':
+            if role in ('watcher', 'weekly-watcher'):
                 if not (run / 'pause-requested').exists():
                     save_private(status_file, {'phase': 'watching', 'pid': os.getpid(), 'at': time.time()})
                     result = subprocess.run([sys.executable, '-u', '-m', 'ua_workflows.replica_main_table', 'watch',

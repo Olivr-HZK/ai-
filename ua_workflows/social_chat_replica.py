@@ -229,7 +229,11 @@ def fetch_source(state, item, client, route):
         return value
     destination = state.root / 'sources' / record_id / item['source']['name']
     if reuse_source(state, item):
-        return state.get(record_id)
+        cached = state.get(record_id)
+        require(not item.get('weekly_delivery') or
+                item['weekly_delivery']['attachment_sha256s'] == [cached.get('source_sha256')],
+                'Cached weekly source does not match the verified attachment')
+        return cached
     row = record(client, route, record_id)
     check_record(row, item, state.scope)
     if row['fields'].get(state.scope['target_field']):
@@ -251,6 +255,9 @@ def fetch_source(state, item, client, route):
                         require(size <= item['source']['size'], 'Original exceeds recorded byte size')
                         stream.write(block)
             require(size == item['source']['size'], 'Original byte size mismatch')
+            require(not item.get('weekly_delivery') or
+                    item['weekly_delivery']['attachment_sha256s'] == [digest(partial)],
+                    'Weekly source does not match the verified attachment')
             partial.replace(destination)
             value.update(stage='source_ready', source_path=str(destination), source_sha256=digest(destination), source_bytes_verified=True)
             # An old decode receipt does not describe newly fetched bytes.
@@ -328,7 +335,7 @@ def backfill(state, values, client, route, *, on_progress=None):
             value.update(stage='feishu_upload_intent')
             persist(value)
             try:
-                token = upload_attachment(client, {'feishu': {'app_token': APP}}, path, receipt['name'])
+                token = upload_attachment(client, {'feishu': {'app_token': state.scope.get('app_token', APP)}}, path, receipt['name'])
             except (requests.RequestException, TimeoutError):
                 value.update(stage='attachment_unknown', error='Attachment upload receipt unknown; verified local result retained; no automatic POST replay')
                 persist(value)
@@ -754,6 +761,9 @@ class Runner:
                     value = self.state.get(item['record_id'])
                     if value['stage'] != 'source_ready':
                         continue
+                    require(not item.get('weekly_delivery') or
+                            item['weekly_delivery']['attachment_sha256s'] == [value.get('source_sha256')],
+                            'Weekly upload source differs from independently verified attachment')
                     if self.state.scope.get('media_orientation_policy'):
                         from ua_workflows.social_chat_media_orientation import POLICY as ORIENTATION_POLICY, require_non_landscape
                         require(self.state.scope['media_orientation_policy'] == ORIENTATION_POLICY, 'Unsupported media orientation policy')
@@ -827,7 +837,7 @@ class Runner:
             if item.get('ok'):
                 value['stage'] = 'logo_ready' if item['code'] == 'already_done' else 'logo_accepted'
                 if item['code'] == 'already_done':
-                    value.update({key: item[key] for key in ('visual_review_flagged', 'visual_review_message')
+                    value.update({key: item[key] for key in ('visual_review_flagged', 'visual_review_message', 'logo_usage_risk')
                                   if key in item})
             elif item.get('code') == 'not_submitted':
                 value['stage'] = 'analysis_ready'

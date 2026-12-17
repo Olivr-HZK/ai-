@@ -82,6 +82,13 @@ def package_selection(base, selection, output_dir=None):
     base = Path(base).resolve()
     target = date.fromisoformat(selection['target_date']).isoformat()
     items = [normalize(base, e, n, target) for n, e in enumerate(selection['items'], 1)]
+    scope_path = base / 'scope.json'
+    scope = json.loads(scope_path.read_text()) if scope_path.exists() else {}
+    safety = scope.get('content_safety_policy') or selection.get('content_safety_policy')
+    if safety is not None:
+        from ua_workflows.social_chat_content_policy import require_safe_admission
+        for entry, item in zip(selection['items'], items):
+            require_safe_admission(safety, entry.get('review'), [f['sha256'] for f in item['files']])
     if not items:
         return {'status': 'empty', 'selected': 0}
     expected = selection.get('selected_count', selection.get('counts', {}).get('selected', len(items)))

@@ -282,6 +282,36 @@ def test_readback_failure_resumes_with_get_only(base):
     assert len(client.posts)==1
 
 
+def test_destination_switch_routes_new_reports_and_preserves_old_receipts(base):
+    old_config = config()
+    report.save(base/'config-snapshot.json', old_config)
+
+    class SwitchedClient(Client):
+        def call(self, method, route, **kwargs):
+            if route == 'im/v1/chats/oc_new':
+                return {'name': 'Afizzy group', 'chat_mode': 'group'}
+            response = super().call(method, route, **kwargs)
+            if method == 'POST':
+                response['chat_id'] = kwargs['json']['receive_id']
+            return response
+
+    client = SwitchedClient()
+    old_receipt = report.send(base, old_config, client)
+    new_config = copy.deepcopy(old_config)
+    new_config['daily_workflow']['completion_broadcast']['destination'] = 'afizzy_completion_report'
+    new_config['afizzy_completion_report'] = {
+        'enabled': True, 'mention_all': False, 'chat_id': 'oc_new', 'chat_name': 'Afizzy group'}
+    checked = report.send(base, new_config, client)
+    assert checked['status'] == 'verified'
+    assert (checked['chat_id'], checked['message_id']) == (old_receipt['chat_id'], old_receipt['message_id'])
+    assert [post['receive_id'] for post in client.posts] == ['oc_allowed']
+
+    new_batch = base/'new-batch'
+    new_batch.mkdir()
+    assert report.send(new_batch, new_config, client)['chat_id'] == 'oc_new'
+    assert [post['receive_id'] for post in client.posts] == ['oc_allowed', 'oc_new']
+
+
 def test_group_change_blocks_before_send(base):
     client=Client();client.wrong_group=True
     with pytest.raises(ValueError,match='group identity'):report.send(base,config(),client)
