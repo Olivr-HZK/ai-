@@ -778,10 +778,26 @@ class Runner:
             time.sleep(5)
         return False
 
+    def refresh_translation_session(self):
+        if self.auth_mode == 'browser':
+            identity = self.api.authenticate()
+            if identity['account_id'] != self.auth['account_id']:
+                raise ReplicaError('account_changed', '译制登录账号与原回执不一致')
+
+    def translation_job(self, job_id):
+        try:
+            return self.api.job(job_id)
+        except ReplicaError as error:
+            if self.auth_mode != 'browser' or error.code != 'authentication_required':
+                raise
+        self.refresh_translation_session()
+        return self.api.job(job_id)
+
     def translate(self, job_id, lang, mode='original'):
         if self.delivery_only:
             raise ReplicaError('result_unknown', '守护续接不可提交译制')
         trim = {'remove_cta': True, 'remove_gameplay': False} if mode == 'original' else None
+        self.refresh_translation_session()
         self.check_claim()
         result = translate_many(self.api, [job_id], self.ck, [lang], parts=('text', 'voice'),
                                 input_mode=mode, trim=trim)
@@ -789,7 +805,16 @@ class Runner:
         if not res.get('ok'):
             raise RuntimeError('翻译未提交：' + str(res.get('code')))
         for _ in range(240):
-            ko = ((self.api.job(job_id).get('translation') or {}).get('languages') or {}).get(lang) or {}
+            try:
+                job = self.translation_job(job_id)
+            except ReplicaError as error:
+                if error.code not in {'read_failed', 'rate_limited', 'temporarily_rejected'} and not (
+                        error.status is not None and error.status >= 500):
+                    raise
+                # This job is already accepted. Retry its status read only.
+                time.sleep(max(20, error.retry_after or 0))
+                continue
+            ko = ((job.get('translation') or {}).get('languages') or {}).get(lang) or {}
             if ko.get('status') == 'completed':
                 break
             if ko.get('status') in {'failed', 'error'}:
@@ -812,7 +837,7 @@ class Runner:
         return Path(videos[0]['path'])
 
     def read_pool_translation(self, job_id, lang):
-        job = self.api.job(job_id)
+        job = self.translation_job(job_id)
         if job.get('id') != job_id:
             raise MultiPersonUnsupported('译制任务身份不匹配')
         saved = self.ck.get('translations', job_id) or {}
