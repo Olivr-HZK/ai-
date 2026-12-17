@@ -14,7 +14,7 @@
 
 ## Mac mini 开发
 
-在 Mini 上打开 `/Users/ggbond/oliver/ua-dev`，交接分支为 `codex/mini-dev`。此目录有独立的 Git 仓库和 Python 环境。离线回归在开发目录执行。
+在 Mini 上打开 `/Users/ggbond/oliver/ua-dev`，直接在 `main` 上开发。此目录有独立的 Git 仓库和 Python 环境。离线回归在开发目录执行。
 
 ```sh
 cd ~/oliver/ua-dev
