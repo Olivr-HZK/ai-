@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import requests
 
 from ua_workflows.replica_auth_bridge import Broker, BridgeSession, BridgeMediaResponse, BridgeResponse
-from ua_workflows.replica_studio_api import ReplicaError
+from ua_workflows.replica_studio_api import ReplicaAPI, ReplicaError
 
 
 class BridgeTransportTests(unittest.TestCase):
@@ -55,6 +55,17 @@ class BridgeTransportTests(unittest.TestCase):
         response = BridgeMediaResponse(session, 'https://replica-studio.upupup.today/api/jobs/job-a/files/a.mp4', {})
         with self.assertRaises(requests.ConnectionError):
             b''.join(response.iter_content(2))
+
+    def test_file_authentication_error_is_visible_to_replica_download(self):
+        rpc_reply = {'status': 401, 'headers': {'content-type': 'application/json'}, 'body': 'e30='}
+        with tempfile.TemporaryDirectory() as folder, patch('ua_workflows.replica_auth_bridge.rpc', return_value=rpc_reply):
+            output = Path(folder) / 'clip.mp4'
+            api = ReplicaAPI(session=BridgeSession())
+            with self.assertRaises(ReplicaError) as error:
+                api.download('job-a', {'name': 'clip.mp4', 'bytes': 3, 'url': '/api/jobs/job-a/files/clip.mp4'}, output)
+            self.assertEqual(error.exception.code, 'authentication_required')
+            self.assertEqual(error.exception.status, 401)
+            self.assertFalse(output.exists())
 
 
 class BrokerTests(unittest.IsolatedAsyncioTestCase):

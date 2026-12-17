@@ -5,7 +5,8 @@ import io
 import json
 from pathlib import Path
 import uuid
-from unittest.mock import patch
+from unittest import TestCase
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -13,7 +14,59 @@ from test_replica_main_table import MainFixture, API, row
 from ua_workflows import replica_main_table as main
 from ua_workflows import material_replica as material
 from ua_workflows.replica_images import ENDPOINT, WORKFLOW, MODEL, PROVIDER
+from ua_workflows.replica_main_images import DeferredReplica
 from ua_workflows.replica_studio_api import ReplicaError, save_private
+
+
+class DownloadSessionTests(TestCase):
+    def test_refreshes_same_account_for_plan_and_file(self):
+        for method, args in (('download_plan', (['job'],)), ('download', ('job', {'name': 'clip.mp4'}, Path('clip.mp4')))):
+            with self.subTest(method=method):
+                expired = Mock()
+                fresh = Mock()
+                for client in (expired, fresh):
+                    client.authenticate.return_value = {'account_id': 'original'}
+                getattr(expired, method).side_effect = ReplicaError('authentication_required', 'expired', 403)
+                factory = Mock(side_effect=[expired, fresh])
+                replica = DeferredReplica(factory, 'original')
+                self.assertIs(getattr(replica, method)(*args), getattr(fresh, method).return_value)
+                expired.authenticate.assert_called_once()
+                fresh.authenticate.assert_called_once()
+                getattr(expired, method).assert_called_once_with(*args)
+                getattr(fresh, method).assert_called_once_with(*args)
+                self.assertEqual(factory.call_count, 2)
+
+    def test_download_retry_is_bounded_and_refuses_a_changed_account(self):
+        for account, code in (('original', 'authentication_required'), ('other', 'account_changed')):
+            with self.subTest(account=account):
+                expired = Mock()
+                replacement = Mock()
+                expired.authenticate.return_value = {'account_id': 'original'}
+                replacement.authenticate.return_value = {'account_id': account}
+                for client in (expired, replacement):
+                    client.download_plan.side_effect = ReplicaError('authentication_required', 'expired')
+                factory = Mock(side_effect=[expired, replacement])
+                with self.assertRaises(ReplicaError) as error:
+                    DeferredReplica(factory, 'original').download_plan(['job'])
+                self.assertEqual(error.exception.code, code)
+                self.assertEqual(factory.call_count, 2)
+                self.assertEqual(replacement.download_plan.call_count, int(account == 'original'))
+
+    def test_generation_is_not_retried_and_download_rate_limit_is_preserved(self):
+        client = Mock()
+        client.authenticate.return_value = {'account_id': 'original'}
+        client.smart_logo.side_effect = ReplicaError('authentication_required', 'expired')
+        client.download_plan.side_effect = ReplicaError('rate_limited', 'wait', 429)
+        factory = Mock(return_value=client)
+        replica = DeferredReplica(factory, 'original')
+        with self.assertRaises(ReplicaError):
+            replica.smart_logo({'id': 'job'}, {})
+        with self.assertRaises(ReplicaError) as error:
+            replica.download_plan(['job'])
+        self.assertEqual(error.exception.status, 429)
+        factory.assert_called_once()
+        client.smart_logo.assert_called_once()
+        client.download_plan.assert_called_once()
 
 
 class Lab:

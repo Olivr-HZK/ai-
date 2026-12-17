@@ -88,6 +88,7 @@ class BridgeMediaResponse:
     def __init__(self, session, url, kwargs):
         self.session, self.url, self.kwargs = session, url, kwargs
         self.current = self._read(0)
+        self.headers = self.current.headers
         self.offset, self.total = 0, None
         if self.current.status_code == 206:
             match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', self.current.headers.get('content-range', ''))
@@ -107,6 +108,9 @@ class BridgeMediaResponse:
 
     def __exit__(self, *args):
         return False
+
+    def json(self):
+        return self.current.json()
 
     def iter_content(self, chunk_size):
         current = self.current

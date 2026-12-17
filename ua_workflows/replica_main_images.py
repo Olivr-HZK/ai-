@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 from pathlib import Path
 import os
 import re
@@ -69,6 +70,25 @@ class DeferredReplica:
                 raise ReplicaError('account_changed', 'Replica account differs from the main-table checkpoint')
             self.client = client
         return getattr(self.client, name)
+
+    def _download_with_session_refresh(self, operation, *args, **kwargs):
+        try:
+            return self.__getattr__(operation)(*args, **kwargs)
+        except ReplicaError as error:
+            if error.code != 'authentication_required':
+                raise
+            logging.getLogger(__name__).warning(
+                'Refreshing Replica session after download authentication failure (%s, HTTP %s)',
+                operation, error.status)
+        self.client = None
+        return self.__getattr__(operation)(*args, **kwargs)
+
+    def download_plan(self, *args, **kwargs):
+        # The download plan uses POST but only describes existing files.
+        return self._download_with_session_refresh('download_plan', *args, **kwargs)
+
+    def download(self, *args, **kwargs):
+        return self._download_with_session_refresh('download', *args, **kwargs)
 
 
 class MainImagesMixin:
