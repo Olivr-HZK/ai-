@@ -10,10 +10,11 @@ from ua_workflows.afizzy_daily_report import load,save,sha,digest,require,produc
 from ua_workflows.shared.config import project_env_values
 
 
-def build_payload(stats,url):
+def build_payload(stats,url, *, title=None):
     t=stats['total'];require(t['selected']==stats['verified_records'],'WeCom import count is not verified')
     day=datetime.fromisoformat(stats['target_date'])
-    lines=[f'**竞品素材日报 · {day.month}月{day.day}日**','',
+    title = title or f'竞品素材日报 · {day.month}月{day.day}日'
+    lines=[f'**{title}**','',
            f'竞品上新：**{t["new"]}条**',f'去重后入表：**{t["selected"]}条**','', '**竞品明细**']
     for title, products in product_sections(stats['products']):
         if title:

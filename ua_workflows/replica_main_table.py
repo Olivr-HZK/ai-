@@ -24,6 +24,7 @@ from ua_workflows.social_chat_replica import APP, TABLE, State, ReplicaFeishu, s
 from ua_workflows.replica_recovery import UNKNOWN
 from ua_workflows.replica_error_messages import describe_error, progress_error
 from ua_workflows.shared.config import DATA_DIR
+from ua_workflows import replica_weekly_table as weekly
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / 'config/replica_main_table.json'
@@ -45,7 +46,8 @@ def request_action(value):
 
 def config(path=CONFIG):
     v = daily.load(path)
-    if (v.get('app_token') != APP or v.get('table_id') not in (TABLE, WEEKLY_TABLE)
+    table = weekly.context(v)
+    if ((table is None and (v.get('app_token') != APP or v.get('table_id') not in (TABLE, WEEKLY_TABLE)))
             or v.get('trigger_mode') != 'request_type' or v.get('trigger_field') != TYPE
             or v.get('trigger_values') != ACTIONS
             or v.get('source_field') != SOURCE or v.get('target_field') != RESULT
@@ -64,7 +66,7 @@ def input_fingerprint(row):
     return fingerprint(request_fields(row['fields'], row['record_id']))
 
 
-def plan(row, *, existing_logo=False):
+def plan(row, *, existing_logo=False, week=None):
     f, rid = row['fields'], row['record_id']
     action = request_action(f.get(TYPE))
     if action is None:
@@ -79,10 +81,13 @@ def plan(row, *, existing_logo=False):
                 or any(lang not in LANGUAGES for lang in languages)):
             raise DemandBlocked('请先在复刻目标语言选择至少一个支持的语言，补齐后会自动继续')
         fields = {**fields, '目标语言': languages[:1]}
+    if week is not None and (fields['人物参考图'] or f.get('素材类型') not in ('图片', '视频')
+                             or (f.get('素材类型') == '图片' and week.get('image_logo_enabled') is not True)):
+        raise DemandBlocked('该需求不在周表已核准能力内')
     if f.get('素材类型') == '图片':
         value = plan_images({**row, 'fields': {**f, TYPE: action}}, SOURCE)
     else:
-        value = plan_request({'record_id': rid, 'fields': fields}, row, allow_missing_date=True)
+        value = plan_request({'record_id': rid, 'fields': fields}, row, allow_missing_date=week is None, **({'source_field': SOURCE} if week is not None else {}))
     if action == '替换语言':
         value['languages'] = list(dict.fromkeys(LANGUAGES[x] for x in languages))
         value['pipeline'] = ['logo', 'translation']
@@ -92,11 +97,24 @@ def plan(row, *, existing_logo=False):
 
 
 class MainTableFeishu(ReplicaFeishu):
-    """Use only the allowed read endpoints when refreshing an expired token."""
+    """Use the public batch reader for single main-table records, without writes."""
     table_id = TABLE
 
+    def __init__(self, table=None):
+        self.weekly_table = table
+        super().__init__()
+
     def call(self, method, route, **kwargs):
-        prefix = f'bitable/v1/apps/{APP}/tables/{self.table_id}/records/'
+        table = getattr(self, 'weekly_table', None)
+        destination = table.route if table else f'bitable/v1/apps/{APP}/tables/{self.table_id}'
+        if table and route.startswith('bitable/'):
+            if not route.startswith(destination + '/'):
+                raise ValueError('阻止周监听访问其他表')
+            read = method == 'GET' or method == 'POST' and route in (
+                destination + '/records/search', destination + '/records/batch_get')
+            if not read:
+                table.validate_schema(self.listing(destination + '/fields'), {})
+        prefix = destination + '/records/'
         rid = route[len(prefix):] if route.startswith(prefix) else ''
         single = method == 'GET' and re.fullmatch(r'rec[A-Za-z0-9]+', rid)
         search = method == 'POST' and route == prefix + 'search'
@@ -113,7 +131,10 @@ class MainTableFeishu(ReplicaFeishu):
                 if any(code in str(error) for code in ('code=99991663', 'code=99991668')):
                     if refreshed:
                         raise ReplicaError('read_failed', 'Feishu read credentials are temporarily unavailable') from None
-                    self.__init__()
+                    if table:
+                        ReplicaFeishu.__init__(self)
+                    else:
+                        self.__init__()
                     refreshed = True
                     continue
                 if 'code=1254607' in str(error):
@@ -130,16 +151,24 @@ class MainTableFeishu(ReplicaFeishu):
 class MainState(PoolState):
     def __init__(self, root, settings):
         root = Path(root).resolve()
-        table_id = settings.get('table_id', TABLE)
+        table = weekly.context(settings)
+        if table:
+            weekly.check_runtime(root)
+        identity = {'workflow': settings['workflow_id'] if table else 'main_table_replica',
+                    'app_token': table.app_token if table else APP, 'table_id': settings.get('table_id', TABLE),
+                    'source_field': SOURCE, 'target_field': RESULT}
+        if table:
+            identity.update(schema_sha256=table.schema_sha256, expected_account=settings['expected_account'],
+                            source_field_id=settings['fields'][SOURCE], target_field_id=settings['fields'][RESULT],
+                            image_logo_enabled=settings.get('image_logo_enabled') is True,
+                            video_logo_policy=settings.get('video_logo_policy'))
         if not (root / 'scope.json').exists():
-            save_private(root / 'scope.json', {'version': 1, 'workflow': 'main_table_replica',
-                'app_token': APP, 'table_id': table_id, 'target_date': 'manual-main-table', 'items': [],
+            save_private(root / 'scope.json', {'version': 1, **identity,
+                'target_date': 'manual-main-table', 'items': [],
                 'source_field': SOURCE, 'target_field': RESULT, 'date_field': '目标日期',
                 'media_type_field': '素材类型', 'media_orientation_policy': POLICY})
         State.__init__(self, root)
-        if (self.scope.get('workflow') != 'main_table_replica' or self.scope.get('table_id') != table_id
-                or self.scope.get('app_token') != APP or self.scope.get('source_field') != SOURCE
-                or self.scope.get('target_field') != RESULT):
+        if any(self.scope.get(key) != value for key, value in identity.items()):
             raise ValueError('Main-table runtime belongs to another workflow')
 
     def path(self, record_id):
@@ -180,17 +209,27 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
     def __init__(self, state, settings, *args, feishu=None, **kwargs):
         owned = feishu is None
         self.table_id = settings.get('table_id', TABLE)
-        super().__init__(state, settings, *args, feishu=self._table_client() if owned else feishu, **kwargs)
+        self.weekly_table = weekly.context(settings)
+        if self.weekly_table and kwargs.get('api_factory') is None:
+            from .replica_studio_api import ReplicaAPI
+            def weekly_api():
+                api = ReplicaAPI.configured(auth_mode=settings['auth_mode'],
+                                            expected_account=settings['expected_account'], confirm_paid=True)
+                api.require_shared_capacity = True
+                return api
+            kwargs['api_factory'] = weekly_api
+        super().__init__(state, settings, *args, feishu=self.table_client() if owned else feishu, **kwargs)
         self._owns_feishu = owned
 
-    def _table_client(self):
-        client = MainTableFeishu()
+    def table_client(self):
+        table = getattr(self, 'weekly_table', None)
+        client = MainTableFeishu(table) if table else MainTableFeishu()
         client.table_id = self.table_id
         return client
 
     def refresh_feishu(self):
         if self._owns_feishu and (self.feishu is None or time.monotonic() - self._feishu_auth_at >= 3600):
-            self.feishu = self._table_client()
+            self.feishu = self.table_client()
             self._feishu_auth_at = time.monotonic()
 
     def observe(self, phase, **extra):
@@ -200,7 +239,8 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
         return super(RequestRunner, self).observe(phase, **extra)
 
     def destination_route(self):
-        return f'bitable/v1/apps/{APP}/tables/{self.table_id}'
+        table = getattr(self, 'weekly_table', None)
+        return table.route if table else f'bitable/v1/apps/{APP}/tables/{self.table_id}'
 
     def validate_destination_fields(self, schema):
         fields = {f['field_name']: f for f in schema}
@@ -212,6 +252,8 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
             options = (risk_field.get('property') or {}).get('options', [])
             if not set(LOGO_USAGE_RISKS) <= {option.get('name') for option in options}:
                 raise ValueError('Main-table usage risk select options changed')
+        if getattr(self, 'weekly_table', None):
+            self.weekly_table.validate_schema(schema, types)
         for name, kind in types.items():
             if (fields.get(name, {}).get('field_id') != self.settings['fields'].get(name)
                     or fields[name]['type'] not in (kind if isinstance(kind, tuple) else (kind,))):
@@ -247,8 +289,9 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
 
     def _admit(self):
         self.refresh_feishu()
+        table = getattr(self, 'weekly_table', None)
         gate = None
-        if self.table_id == WEEKLY_TABLE:
+        if self.settings.get("table_id") == WEEKLY_TABLE:
             gate = daily.load(self.state.root / 'admission-gate.json')
             if (gate.get('table_id') != self.table_id or gate.get('mode') not in ('pilot', 'open')
                     or any(not isinstance(gate.get(key), list) for key in ('pilot', 'hold'))):
@@ -265,13 +308,19 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
                     continue
             row = record(self.feishu, self.route, rid)
             f = row['fields']
+            delivery = weekly.delivered_source(row, table, SOURCE) if table else None
+            if table and not delivery:
+                continue
             if request_action(f.get(TYPE)) == '替换语言' and f.get(RESULT):
-                self._admit_existing_logo(row)
+                if not table or rid in self.state.items:
+                    self._admit_existing_logo(row)
                 continue
             if request_action(f.get(TYPE)) not in ACTIONS or f.get(RESULT):
                 continue
             try:
-                item = plan(row)
+                item = plan(row, week=self.settings if table else None)
+                if table:
+                    item['weekly_delivery'] = delivery
                 if gate is not None and rid in gate.get('reuse', {}):
                     binding = gate['reuse'][rid]
                     if (item['action'] != '替换logo' or item.get('media_type', '视频') != '视频'
@@ -298,6 +347,7 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
                     saved = daily.load(path)
                     if (saved['input_fingerprint'] != input_fingerprint(row) or saved['source'] != item['source']
                             or saved.get('sources') != item.get('sources')
+                            or saved.get('weekly_delivery') != item.get('weekly_delivery')
                             or saved.get('brand_reference') != item.get('brand_reference')
                             or saved.get('weekly_logo_receipt') != item.get('weekly_logo_receipt')
                             or f.get(EXECUTION) not in (None, '', saved['execution_id'])):
@@ -308,7 +358,7 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
                 else:
                     item.update(execution_id=str(uuid.uuid4()), requested_at=self.now(), trigger_mode='request_type')
                     if item['action'] == '替换语言' and item.get('engine') != 'videolab':
-                        item['translation_policy'] = 'text-voice-remove-cta-v1'
+                        item['translation_policy'] = 'legacy-voice' if table else 'text-voice-remove-cta-v1'
                     if (item['action'] == '替换logo' and item.get('engine') != 'videolab'
                             and self.settings.get('video_logo_policy') == FIXED_LOGO_POLICY):
                         item['video_logo_policy'] = FIXED_LOGO_POLICY
@@ -333,7 +383,12 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
         from ua_workflows.replica_studio_api import step_state
         rid, fields = row['record_id'], row['fields']
         try:
-            item = plan(row, existing_logo=True)
+            table = getattr(self, 'weekly_table', None)
+            item = plan(row, existing_logo=True, week=self.settings if table else None)
+            if table:
+                item['weekly_delivery'] = weekly.delivered_source(row, table, SOURCE)
+                if not item['weekly_delivery']:
+                    raise DemandBlocked('无法核验周表原件归属')
             attachments = [source_identity(v) for v in fields[RESULT]]
             if len({a['file_token'] for a in attachments}) != len(attachments):
                 raise DemandBlocked('复刻附件存在重复标识')
@@ -341,7 +396,8 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
             if not job_id or not all(c.isalnum() or c in '-_' for c in job_id):
                 raise DemandBlocked('缺少原Logo任务ID')
             old = self.state.items.get(rid)
-            if old and (old['source'] != item['source'] or self.state.get(rid).get('job_id') != job_id):
+            if old and (old['source'] != item['source'] or self.state.get(rid).get('job_id') != job_id
+                        or old.get('weekly_delivery') != item.get('weekly_delivery')):
                 raise DemandBlocked('原任务或原附件与记录不一致')
             job = self.api.job(job_id)
             view = job.get('logo_replace_view') or {}
@@ -358,7 +414,8 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
             if path.exists():
                 saved = daily.load(path)
                 if (saved['source'] != item['source'] or saved['existing_attachments'] != attachments
-                        or saved['existing_logo']['job_id'] != job_id):
+                        or saved['existing_logo']['job_id'] != job_id
+                        or saved.get('weekly_delivery') != item.get('weekly_delivery')):
                     raise DemandBlocked('原任务或已有附件已变化')
                 item = saved
             else:
@@ -369,7 +426,7 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
                             existing_attachments=attachments,
                             existing_logo={'job_id': job_id, 'result_file': view['result_file'],
                                            'usage_risk': logo_review_fields(job)['logo_usage_risk']},
-                            translation_policy='legacy-voice' if legacy else 'text-voice-remove-cta-v1')
+                            translation_policy='legacy-voice' if legacy or table else 'text-voice-remove-cta-v1')
                 if old:
                     previous = self.state.get(rid)
                     fixed_input = previous.get('fixed_logo_input')
@@ -418,6 +475,17 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
                  and (f.get('目标日期') or None) == item['target_date']
                  and sources == item.get('sources',[item['source']]))
         value = self.state.get(rid)
+        table = getattr(self, 'weekly_table', None)
+        if table:
+            self.validate_destination_fields(self.feishu.listing(self.route + '/fields'))
+            proof = weekly.delivered_source(row, table, SOURCE)
+            valid = valid and bool(proof) and proof == item.get('weekly_delivery')
+            hashes = (proof or {}).get('attachment_sha256s')
+            if hashes and value.get('source_sha256'):
+                valid = valid and hashes == [value['source_sha256']]
+            if hashes and value.get('image_sources'):
+                image_hashes = [x['sha256'] for x in value['image_sources']]
+                valid = valid and image_hashes == hashes[:len(image_hashes)]
         if item.get('existing_logo'):
             from ua_workflows.replica_main_translation import _same_attachments, _merge_attachments
             baseline = [{'token': x['file_token'], 'name': x['name'], 'size': x['size']}
@@ -493,10 +561,14 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('action', choices=['watch', 'pause', 'status', 'plan'])
     p.add_argument('--config', type=Path, default=CONFIG)
-    p.add_argument('--run-dir', type=Path, default=DATA_DIR / 'replica-main-table-worker')
+    p.add_argument('--run-dir', type=Path)
     p.add_argument('--poll-interval', type=float, default=15)
     p.add_argument('--background', action='store_true')
     args = p.parse_args(argv); settings = config(args.config)
+    table = weekly.context(settings)
+    args.run_dir = args.run_dir or (weekly.RUNTIME if table or settings['table_id'] == WEEKLY_TABLE else DATA_DIR / 'replica-main-table-worker')
+    if table:
+        weekly.check_runtime(args.run_dir)
     if args.action == 'pause':
         save_private(args.run_dir / 'pause-requested', {'requested_at': time.time()}); return
     if args.action == 'status':
@@ -505,12 +577,22 @@ def main(argv=None):
                           'progress': daily.load(progress) if progress.exists() else None}, ensure_ascii=False)); return
     if args.action == 'plan':
         # Read-only, without initializing a Replica account or creating runtime scope.
-        obj = MainRunner.__new__(MainRunner); obj.table_id = settings['table_id']
-        obj.feishu = obj._table_client(); obj.route = obj.destination_route()
-        print(json.dumps({'requested_record_ids': [r['record_id'] for r in obj.requested_rows()],
-                          'business_submitted': False, 'table_id': settings['table_id']}, ensure_ascii=False)); return
+        obj = MainRunner.__new__(MainRunner)
+        obj.weekly_table, obj.settings = table, settings
+        obj.table_id = settings['table_id']
+        obj.feishu = obj.table_client()
+        obj.route = obj.destination_route()
+        if table:
+            obj.validate_destination_fields(obj.feishu.listing(obj.route + '/fields'))
+        print(json.dumps({'requested_record_ids': [r['record_id'] for r in obj.requested_rows()
+                                                   if not table or weekly.delivered_source(r, table, SOURCE)],
+                          'business_submitted': False, 'table_id': settings['table_id']},
+                         ensure_ascii=False)); return
     if not settings.get('watcher_enabled') or not 1 <= args.poll_interval <= 300:
         raise ValueError('Main-table watcher is disabled or polling interval invalid')
+    if table:
+        from .replica_submit_capacity import load_capacity
+        load_capacity(settings['expected_account'], required=True)
     args.run_dir.mkdir(parents=True, exist_ok=True)
     if args.background:
         with (args.run_dir / 'worker.log').open('a') as log:

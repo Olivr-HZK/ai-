@@ -12,6 +12,7 @@ POLICY = {'version': 'non-landscape-original-media-v1', 'landscape': 'exclude',
           'square': 'keep', 'unknown': 'pending',
           'checkpoints': ['before_cover_dedupe', 'before_ingestion', 'before_replication']}
 IMAGES = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.bmp', '.tif', '.tiff'}
+GENERIC_IMAGES = {'.image', '.img'}
 VIDEOS = {'.mp4', '.mov', '.webm', '.mkv', '.m4v', '.avi'}
 
 
@@ -36,7 +37,7 @@ def inspect_media(path, expected_sha256=None):
         receipt['source_sha256'] = before
         if expected_sha256 is not None and before != expected_sha256:
             raise ValueError('source_hash_mismatch')
-        if path.suffix.lower() in IMAGES:
+        if path.suffix.lower() in IMAGES | GENERIC_IMAGES:
             from PIL import Image
             with Image.open(path) as image:
                 w, h = image.size
@@ -45,6 +46,8 @@ def inspect_media(path, expected_sha256=None):
                     raise ValueError('invalid_exif_orientation')
                 receipt.update(kind='图片', encoded_width=w, encoded_height=h,
                                exif_orientation=exif_orientation, method='Pillow-original')
+                if path.suffix.lower() in GENERIC_IMAGES:
+                    receipt['image_format'] = image.format
                 if exif_orientation in (5, 6, 7, 8):
                     w, h = h, w
                 image.load()

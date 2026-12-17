@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "workflow_id": "afizzy-weekly-tool",
+  "app_token": null,
+  "table_id": null,
+  "base_url": null,
+  "view_id": null,
+  "schema_sha256": null,
+  "select_option_baseline": {},
+  "trigger_mode": "request_type",
+  "trigger_field": "复刻需求类型",
+  "trigger_values": ["替换logo", "替换语言"],
+  "watcher_enabled": false,
+  "allowed_actions": ["替换logo", "替换语言"],
+  "translation_requires_logo": true,
+  "image_logo_enabled": false,
+  "auth_mode": "browser",
+  "source_field": "竞品素材（图片/视频/Playable）去除男频",
+  "target_field": "复刻附件",
+  "fields": {},
+  "expected_account": null
+}

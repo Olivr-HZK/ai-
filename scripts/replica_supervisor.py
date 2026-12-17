@@ -20,9 +20,20 @@ def main(role):
     if role not in ('bridge', 'watcher', 'weekly-watcher'):
         raise ValueError('Unknown service role')
     dep = DATA_DIR / 'deployment'
-    weekly = role == 'weekly-watcher'
-    run = DATA_DIR / ('replica-weekly-table-worker' if weekly else 'replica-main-table-worker')
-    setting = dep / ('replica-weekly-table.json' if weekly else 'replica-main-table.json')
+    run = DATA_DIR / 'replica-main-table-worker'
+    setting = dep / 'replica-main-table.json'
+    if role == 'weekly-watcher':
+        run = DATA_DIR / 'replica-weekly-table-worker'
+        setting = dep / 'replica-weekly-table.json'
+        from ua_workflows.replica_main_table import WEEKLY_TABLE, config
+        from ua_workflows.replica_weekly_table import context
+        weekly = config(setting)
+        if (weekly.get('watcher_enabled') is not True
+                or (not context(weekly) and weekly['table_id'] != WEEKLY_TABLE)):
+            raise ValueError('Weekly watcher requires independent approved settings')
+        shared = json.loads((dep / 'replica-main-table.json').read_text())
+        if weekly['expected_account'] != shared.get('expected_account'):
+            raise ValueError('Weekly watcher must use the existing authorized bridge account')
     expected = json.loads(setting.read_text()).get('expected_account')
     if not expected:
         raise ValueError('An explicit expected account is required')

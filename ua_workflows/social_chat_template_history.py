@@ -9,6 +9,7 @@ BASELINE_VERSION = 'previous-day-template-baseline-v2'
 VERSION = 'previous-day-template-cross-platform-v3'
 DELIVERED_VERSION = 'previous-day-delivered-templates-v3'
 DELIVERED_CROSS_VERSION = 'previous-day-delivered-cross-platform-v4'
+WEEKLY_VERSION = 'previous-weekly-batch-delivered-cross-platform-v1'
 FEISHU_FALLBACK = 'feishu-original-attachments-v1'
 
 
@@ -64,13 +65,18 @@ def template_identity(row, scope=None):
     os_name, app_id = row.get('os') or row.get('platform'), row.get('app_id', '')
     if not app or app.startswith('未观察到') or os_name not in ('Android', 'iOS'):
         raise ValueError('Template product identity is incomplete')
-    policy = scope.get('previous_day_template_dedupe') if scope is not None else policy_for(VERSION)
+    if scope is not None and scope.get('weekly_template_dedupe'):
+        policy = scope['weekly_template_dedupe']
+        if policy != {'version': WEEKLY_VERSION, 'identity_scope': 'verified_product_across_os'}:
+            raise ValueError('Unsupported weekly template policy')
+    else:
+        policy = scope.get('previous_day_template_dedupe') if scope is not None else policy_for(VERSION)
     # A historical scope without the new policy keeps its original OS boundary.
     if not policy or policy['version'] == LEGACY_VERSION:
         return app, os_name
     if policy['version'] in (BASELINE_VERSION, DELIVERED_VERSION):
         return identity(app, os_name, scope['template_identity_mapping'], app_id)
-    if policy['version'] not in (VERSION, DELIVERED_CROSS_VERSION) or policy.get('identity_scope') != 'verified_product_across_os':
+    if policy['version'] not in (VERSION, DELIVERED_CROSS_VERSION, WEEKLY_VERSION) or policy.get('identity_scope') != 'verified_product_across_os':
         raise ValueError('Unsupported previous-day template policy')
     mapping = scope['cross_platform_product_mapping'] if scope is not None else load_default_mapping()
     product = product_for(app, app_id, mapping)

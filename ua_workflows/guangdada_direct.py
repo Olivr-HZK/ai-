@@ -17,9 +17,10 @@ import sys
 import tempfile
 import time
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 import zipfile
 import requests
-from .guangdada_headless_ui import PRESETS,AVAILABLE_PRESETS,selected_presets,preset_scope_suffix,PresetUI,PreparationError,unique_visible
+from .guangdada_headless_ui import PRESETS,AVAILABLE_PRESETS,WEEKLY_PRESET,selected_presets,preset_scope_suffix,PresetUI,PreparationError,unique_visible,verified_sort
 from .shared.config import DATA_DIR, STATE_ROOT, PROJECT_ROOT, project_env_path
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -27,6 +28,8 @@ SITE='https://www.guangdada.net/modules/creative/display-ads'
 READERS=ROOT/'apps/guangdada-direct/browser-readers.js'
 
 class Paused(RuntimeError):pass
+
+class ResourceBusy(Paused):pass
 
 def ffprobe_binary():
  found=shutil.which('ffprobe')
@@ -43,25 +46,30 @@ def write(path,data):
 
 def sha(path):
  h=hashlib.sha256()
- with path.open('rb') as f:
+ with Path(path).open('rb') as f:
   for block in iter(lambda:f.read(1024*1024),b''):h.update(block)
  return h.hexdigest()
 
 @contextlib.contextmanager
-def profile_lock(root):
+def profile_lock(root, *, weekly=False):
  if root.exists() and any(root.iterdir()) and not any((root/n).exists() for n in ['.gdd-direct-root','.gdd-headless-root']):raise Paused('拒绝使用非专用浏览器目录')
  root.mkdir(parents=True,exist_ok=True,mode=0o700)
  (root/'.gdd-direct-root').touch(mode=0o600,exist_ok=True)
  with (root/'direct.lock').open('a') as f,(root/'runner.lock').open('a') as legacy:
   try:
    fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB);fcntl.flock(legacy,fcntl.LOCK_EX|fcntl.LOCK_NB)
-  except BlockingIOError:raise Paused('本专用配置已有独立采集进程')
+  except BlockingIOError:
+   error=ResourceBusy('本专用配置已有独立采集进程')
+   error.weekly=weekly
+   raise error
   yield
 
 class PageReader:
- def __init__(self,page):self.page=page;self.source=READERS.read_text()
+ def __init__(self,page,weekly=False,sort_mode='newest'):
+  self.page=page;self.source=READERS.read_text();self.weekly=weekly;self.sort_mode=sort_mode
  def call(self,method,arg=None,args=None):
   # No extension permissions, runtime messaging, background worker or offscreen.
+  if method=='scan' and getattr(self,'weekly',False):args=['weekly']
   result=self.page.evaluate(self.source,{'method':method,'args':args or []})
   if result and result.get('error'):raise Paused(result['error'])
   return result
@@ -74,7 +82,7 @@ class PageReader:
    self.safe()
    try:
     meta=self.call('pagination');s=self.call('scan');ids=s['cardKeys'];finger=(s['pageNumber'],tuple(ids))
-    ready=not meta['loading'] and ids and all(ids) and s['newestFirst']
+    ready=not meta['loading'] and ids and all(ids) and verified_sort(s,getattr(self,'sort_mode','newest'))
     if expected:ready=ready and s['pageNumber']==expected['pageNumber'] and ids==expected['cardKeys']
     if after:ready=ready and s['pageNumber']==after['pageNumber']+1 and ids!=after['cardKeys']
     if not ready:key=None;since=0
@@ -88,6 +96,7 @@ class PageReader:
   expected={'cardIndex':row['cardIndex'],'adId':row['adId'],'readDate':read_date};opened=False;result={}
   try:
    self.safe();result=self.call('detail',args=['open',expected]);opened=bool(result.get('opened'));end=time.monotonic()+10
+   if result.get('scroll'):expected['scroll']=result['scroll']
    while not result.get('failure') and time.monotonic()<end:
     if (result.get('firstDiscovered') if read_date else result.get('url')):break
     self.safe();self.page.wait_for_timeout(200);result=self.call('detail',args=['read',expected])
@@ -151,7 +160,14 @@ def collect(reader,state,path,date,max_pages=None,sample_limit=None):
      except (ValueError,TypeError):valid=False
      if not valid:row.update(state='dateUnchecked',reason='未取得可核验首次发现日期');write(path,state);raise Paused('日期未核验')
      row.update(firstDiscovered=value,dateSource=observed.get('source'))
-    if row['firstDiscovered']<date:
+    preset_dates = state.get('use_preset_dates') is True
+    if not preset_dates and state.get('sort_mode')=='estimate-full' and row['firstDiscovered']!=date:
+     row.update(state='dateExcluded',reason='首次发现日期不在本日，按原展示估值排序继续扫页')
+     write(path,state)
+     continue
+    if not preset_dates and state.get('preset') == WEEKLY_PRESET and row['firstDiscovered'] > date:
+     raise Paused('周子批次发现晚于冻结目标日的素材')
+    if not preset_dates and row['firstDiscovered']<date:
      row.update(state='dateExcluded',reason='早于日期下限，未下载')
      for later in range(index+1,len(scan['cardKeys'])+1):
       observed_later=(scan.get('cardDates') or [None]*len(scan['cardKeys']))[later-1]
@@ -188,6 +204,28 @@ def collect(reader,state,path,date,max_pages=None,sample_limit=None):
    scan=reader.wait_page(after=anchor);state.pop('next_intent');write(path,state)
  except BaseException as e:
   state['phase']='paused';state['pause_reason']=str(e).split('https://')[0][:300];write(path,state);raise
+
+
+def restore_weekly_page(reader, state, proof):
+ """Re-enter the proven sequence from a fresh page without guessing jumps."""
+ previous=state.get('next_intent')
+ target=(previous or state['pending_page'])['pageNumber']+(1 if previous else 0)
+ if proof['pageNumber']!=1:
+  raise Paused('周逐页恢复需要从已读回的第 1 页重新对照')
+ known={entry['pageNumber']:entry for entry in state.get('completed_pages',[])}
+ scan=reader.wait_page(expected={'pageNumber':proof['pageNumber'],'cardKeys':proof['cardKeys']})
+ for page in range(1,target):
+  anchor=known.get(page)
+  if not anchor or anchor!={'pageNumber':scan['pageNumber'],'cardKeys':scan['cardKeys']}:
+   raise Paused('周预设页面与已确认断点变化，已保留原地址')
+  reader.safe()
+  if not reader.call('pagination',args=['next',anchor]).get('clicked'):
+   raise Paused('周预设无法恢复到原位置，已保留地址')
+  scan=reader.wait_page(after=anchor)
+ expected=state.get('pending_page')
+ if not previous and expected!={'pageNumber':scan['pageNumber'],'cardKeys':scan['cardKeys']}:
+  raise Paused('周预设待办页与原广告位置不同，已保留原地址')
+ return scan
 
 
 def good_url(url):
@@ -230,7 +268,8 @@ def download(row,directory,depth=0):
    return download_youtube(row,directory)
   suffix=Path(u.path).suffix.lower();suffix=suffix if re.fullmatch(r'\.[a-zA-Z0-9]{1,5}',suffix or '') else {'image':'.img','video':'.mp4','playable':'.html'}[kind]
   if kind=='playable':suffix='.html'
-  name=f"第{row['pageNumber']:04d}页/{kind}/{row['cardIndex']:04d}_{row['adId']}{suffix}"
+  part_suffix = '-%02d' % row['image_part'] if row.get('image_part') else ''
+  name=f"第{row['pageNumber']:04d}页/{kind}/{row['cardIndex']:04d}_{row['adId']}{part_suffix}{suffix}"
   dest=directory/name;dest.parent.mkdir(parents=True,exist_ok=True)
   if row.get('state')=='complete' and dest.exists() and sha(dest)==row.get('sha256'):return {**row,'filename':name}
   part=dest.with_name(dest.name+'.part');started=time.monotonic()
@@ -275,7 +314,7 @@ def download(row,directory,depth=0):
 def md(value):return str(value if value is not None else '未知').replace('|','&#124;').replace('\n',' ')
 def report(state):
  rows=state.get('rows',[])
- out=['# 下载报告',f"- 采集方式：独立浏览器批量采集（不加载扩展）",f"- 目标日期：{state['date']}",f"- 预设：{state['preset']['category']} / {state['preset']['preset']}",f"- 状态：{state['phase']}",f"- 结束原因：{state.get('stop_reason',state.get('pause_reason','尚未结束'))}",'','| 选择位置 | 广告 ID | 类型 | 首次发现日期 | 结果 | 文件 | 原因 | 建议 |','|---|---|---|---|---|---|---|---|']
+ out=['# 下载报告',f"- 采集方式：独立浏览器批量采集（不加载扩展）",f"- {'采集批次日期（保持预设 30 天）' if state.get('use_preset_dates') else '目标日期'}：{state['date']}",f"- 预设：{state['preset']['category']} / {state['preset']['preset']}",f"- 状态：{state['phase']}",f"- 结束原因：{state.get('stop_reason',state.get('pause_reason','尚未结束'))}",'','| 选择位置 | 广告 ID | 类型 | 首次发现日期 | 结果 | 文件 | 原因 | 建议 |','|---|---|---|---|---|---|---|---|']
  names={'image':'图片','video':'视频','playable':'Playable 试玩'}
  results={'complete':'成功','failed':'请求失败','missing':'缺少原地址','dateExcluded':'日期未纳入','dateUnchecked':'日期未核验','pending':'未发起','duplicate':'重复合并','relaunchExcluded':'重投剔除（未下载）'}
  for r in rows:out.append('| '+' | '.join(md(x) for x in [f"第 {r['pageNumber']} 页 · 第 {r['cardIndex']} 个",r['adId'],names.get(r.get('kind'),'未知'),r.get('firstDiscovered'),results.get(r.get('state'),'未发起'),r.get('filename','—'),r.get('reason',''),'Playable外部依赖未打包' if r.get('kind')=='playable' else ''])+' |')
@@ -288,20 +327,51 @@ def report(state):
   out.append('| '+' | '.join(md(x) for x in [f"第 {r['pageNumber']} 页 · 第 {r['cardIndex']} 个",r['adId'],*vals])+' |')
  return '\n'.join(out)+'\n'
 
+def download_creative(row, directory):
+ urls = row.get('originalImageUrls')
+ if not urls:
+  return download(row, directory)
+ if row['kind'] != 'image' or len(urls) != len(set(urls)) or urls[0] != row['url']:
+  return {**row, 'state': 'failed', 'reason': '多图地址的类型、顺序或唯一性不明'}
+ existing = row.get('originals', [])
+ originals = []
+ for index, url in enumerate(urls, 1):
+  saved = existing[index-1] if len(existing) >= index else {}
+  if saved.get('url') != url:saved = {}
+  part = download({**row, 'filename': '', 'state': 'pending', **saved,
+                   'url': url, 'image_part': index}, directory)
+  if part['state'] != 'complete':
+   return {**row, 'state': 'failed', 'reason': '多图第%d张下载失败' % index, 'originals': originals}
+  originals.append({key: part[key] for key in ('filename', 'bytes', 'sha256', 'url', 'state')})
+ return {**row, **originals[0], 'originals': originals, 'reason': ''}
+
+
+def retryable_weekly_failure(row):
+ if row.get('state') != 'failed':
+  return False
+ reason = row.get('reason', '').lower()
+ return not any(text in reason for text in ('removed by the uploader', 'sign in to confirm', 'private video',
+                                           'not available in your country', 'age-restricted', 'copyright claim'))
+
+
 def transfer(state,path,directory,output):
  state['phase']='downloading';write(path,state);rows=state['rows'];seen={};targets=[]
+ retry_ids = state.get('retry_download_ad_ids')
  for i,r in enumerate(rows):
   if r.get('state') in ['dateExcluded','dateUnchecked']:continue
   if skip_relaunch(state,r):continue
   if not r.get('url'):continue
-  if r['url'] in seen:r.update(state='duplicate',reason='与前项相同原地址合并');continue
-  seen[r['url']]=i;targets.append((i,r))
+  media_key=tuple(r.get('originalImageUrls') or [r['url']])
+  if media_key in seen:r.update(state='duplicate',reason='与前项相同原地址合并');continue
+  seen[media_key]=i
+  if retry_ids is None or r['adId'] in retry_ids:
+   targets.append((i,r))
  with ThreadPoolExecutor(max_workers=3) as pool:
-  work={pool.submit(download,r,directory):i for i,r in targets}
+  work={pool.submit(download_creative,r,directory):i for i,r in targets}
   for future in as_completed(work):rows[work[future]]=future.result();write(path,state)
  for r in rows:
   if r.get('state')=='duplicate':
-   original=rows[seen[r['url']]]
+   original=rows[seen[tuple(r.get('originalImageUrls') or [r['url']])]]
    r.update(duplicateOf=original['adId'],filename=original.get('filename',''),reason='与广告 '+original['adId']+' 相同原地址合并；原项'+('下载成功' if original.get('state')=='complete' else '尚未下载成功'))
  files=[r for r in rows if r.get('state')=='complete']
  state['phase']='packing' if files else 'failed' if targets else 'no-media';write(path,state)
@@ -310,7 +380,9 @@ def transfer(state,path,directory,output):
  revision=state.get('download_revision',0)
  archive=output/(state['preset']['key']+'_'+state['date']+(f'_retry{revision}' if revision else '')+'.zip');temporary=archive.with_name(archive.name+'.part')
  with zipfile.ZipFile(temporary,'w',compression=zipfile.ZIP_STORED,allowZip64=True) as z:
-  for r in files:z.write(directory/r['filename'],r['filename'])
+  for row in files:
+   for media in row.get('originals') or [row]:
+    z.write(directory/media['filename'],media['filename'])
   z.writestr('下载报告.md',text)
  with zipfile.ZipFile(temporary) as z:
   if z.testzip() is not None:raise RuntimeError('ZIP CRC校验失败')
@@ -363,7 +435,7 @@ def date_arg(value):
 
 def main(argv=None):
  p=argparse.ArgumentParser(description='独立广大大批量采集：无扩展、无扩展权限、先保存地址再3路CDN下载')
- p.add_argument('command',choices=['run','resume','download-collected','retry-failed'])
+ p.add_argument('command',choices=['run','resume','download-collected','retry-failed','inspect-weekly-preset'])
  p.add_argument('--date',required=True,type=date_arg)
  p.add_argument('--state-dir',type=Path,default=DATA_DIR/'afizzy_daily/collector-state' if STATE_ROOT!=PROJECT_ROOT else Path.home()/'.local/share/gdd-direct')
  p.add_argument('--output',type=Path,default=DATA_DIR/'afizzy_daily/raw' if STATE_ROOT!=PROJECT_ROOT else Path.home()/'Downloads/广大大独立采集')
@@ -375,28 +447,95 @@ def main(argv=None):
  p.add_argument('--max-pages',type=int)
  p.add_argument('--selectors',type=Path)
  p.add_argument('--headed',action='store_true')
+ p.add_argument('--profile-root',type=Path)
+ p.add_argument('--approved-preset-sha256')
+ p.add_argument('--weekly-headless-shell',action='store_true')
+ p.add_argument('--weekly-sort-mode',choices=['newest','estimate-full'])
+ p.add_argument('--weekly-use-preset-dates',action='store_true')
+ p.add_argument('--inspect-normal-login',action='store_true')
  a=p.parse_args(argv)
  if a.sample_per_preset is not None and a.sample_per_preset<1:p.error('小样数量必须为正数')
  if a.max_pages is not None and a.max_pages<1:p.error('页数必须为正数')
+ probe=a.command=='inspect-weekly-preset'
+ if a.inspect_normal_login and not probe:p.error('此选项仅用于已授权的周预设探查')
+ if probe and (a.only!='weekly_tool' or a.sample_per_preset or a.max_pages):
+  p.error('预设探查仅允许显式周预设，不读取采集范围')
+ if a.weekly_use_preset_dates and (a.only!='weekly_tool' or probe or a.weekly_sort_mode!='estimate-full'
+                                   or a.sample_per_preset or a.max_pages):
+  p.error('按周预设原样采集仅支持展示估值全量模式')
+ if not probe:ffprobe_binary()
  from playwright.sync_api import sync_playwright
- ffprobe_binary()
  scope=selected_presets([a.only] if a.only else a.presets)
  suffix=preset_scope_suffix(scope)+(f'_sample{a.sample_per_preset}' if a.sample_per_preset else '')
+ if a.weekly_use_preset_dates:suffix+='_preset_dates'
  private=a.state_dir.expanduser().resolve();work=private/'runs'/f'{a.date}_{suffix}';output=a.output.expanduser().resolve()/f'{a.date}_{suffix}'
+ weekly=scope==[WEEKLY_PRESET]
+ profile=private
+ if weekly:
+  profile=(DATA_DIR/'afizzy_daily/collector-state').resolve()
+  output_family='preset-probe' if probe else 'raw'
+  if (not a.profile_root or a.profile_root.resolve()!=profile or private==profile
+      or private!=(DATA_DIR/'afizzy_weekly/collector-state').resolve()
+      or a.output.expanduser().resolve()!=(DATA_DIR/'afizzy_weekly'/output_family).resolve()
+      or not probe and not re.fullmatch(r'[a-f0-9]{64}',a.approved_preset_sha256 or '')):
+   p.error('周采集须显式使用日任务共享 profile 锁、独立周路径及批准的预设筛选指纹')
+ elif a.profile_root or a.approved_preset_sha256 or a.weekly_headless_shell or a.weekly_sort_mode:
+  p.error('周采集选项不能用于每日采集')
+ if a.weekly_headless_shell and a.headed:
+  p.error('无头 shell 仅适用于后台验收')
+ channel=None if a.weekly_headless_shell else 'chromium'
+ sort_mode=a.weekly_sort_mode or 'newest'
  states=[];attention=[]
- with profile_lock(private):
+ with profile_lock(profile, weekly=weekly):
+  if probe:
+   if not (profile/'profile').is_dir():raise Paused('未找到已有授权浏览器目录')
+   with sync_playwright() as engine:
+    browser=engine.chromium.launch_persistent_context(str(profile/'profile'),channel=channel,
+                                                       headless=not a.headed,args=['--disable-extensions'])
+    try:
+     page=browser.new_page()
+     output.mkdir(parents=True,exist_ok=True,mode=0o700)
+     if a.inspect_normal_login:
+      try:ensure_login(page,a.credentials_env)
+      except Paused:
+       page.screenshot(path=str(output/'login-attention.png'),mask=[page.locator('input')],full_page=False)
+       raise
+     else:
+      page.goto(SITE,wait_until='domcontentloaded',timeout=90000)
+     reader=PageReader(page,weekly=True)
+     reader.safe()
+     coordinator=PresetUI(page,reader,0,json.loads(a.selectors.read_text()) if a.selectors else None,timeout=60)
+     evidence=coordinator.inspect_weekly(output)
+     write(output/'preset-observation.json',evidence)
+     print(json.dumps({key:evidence[key] for key in ('preset','category','dates','newestFirst','sort_state','preset_filter_sha256')},
+                      ensure_ascii=False),flush=True)
+     return 0
+    finally:browser.close()
   work.mkdir(parents=True,exist_ok=True,mode=0o700);output.mkdir(parents=True,exist_ok=True)
   for preset in scope:
    path=work/(preset['key']+'.json')
    if path.exists():
     state=json.loads(path.read_text())
-    if state['date']!=a.date or state['preset']!=preset or state.get('sample_limit')!=a.sample_per_preset:raise Paused('断点日期/范围不同')
+    if (state['date']!=a.date or state['preset']!=preset or state.get('sample_limit')!=a.sample_per_preset
+        or state.get('sort_mode','newest')!=sort_mode
+        or bool(state.get('use_preset_dates'))!=a.weekly_use_preset_dates):raise Paused('断点日期/范围或排序不同')
    else:
-    state={'schema':2,'date':a.date,'preset':preset,'phase':'not-started','rows':[],'sample_limit':a.sample_per_preset,'skip_confirmed_relaunch':True};write(path,state)
+    state={'schema':2,'date':a.date,'preset':preset,'phase':'not-started','rows':[],'sample_limit':a.sample_per_preset,'skip_confirmed_relaunch':True}
+    if weekly:
+     state['sort_mode']=sort_mode
+     state['use_preset_dates']=a.weekly_use_preset_dates
+    write(path,state)
    states.append((state,path))
   if a.command not in ['download-collected','retry-failed'] and any(s['phase'] not in ['addresses-saved','complete','downloading','packing','no-media'] for s,_ in states):
+   if a.weekly_use_preset_dates:
+    run_day=dt.datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
+    for state,path in states:
+     if state.get('preset_range_anchor',run_day)!=run_day:
+      raise Paused('预设 30 天是相对范围，跨日不能混续尚未封账的网页采集')
+     state['preset_range_anchor']=run_day
+     write(path,state)
    with sync_playwright() as engine:
-    browser=engine.chromium.launch_persistent_context(str(private/'profile'),channel='chromium',headless=not a.headed,args=['--disable-extensions'])
+    browser=engine.chromium.launch_persistent_context(str(profile/'profile'),channel=channel,headless=not a.headed,args=['--disable-extensions'])
     try:
      if any(w.url.startswith('chrome-extension:') for w in browser.service_workers):raise Paused('发现扩展运行环境，未继续')
      page=browser.new_page();print(json.dumps({'stage':'checking-normal-login','extension_used':False}),flush=True)
@@ -404,7 +543,7 @@ def main(argv=None):
      except BaseException:
       page.screenshot(path=str(output/'login-attention.png'),mask=[page.locator('input')],full_page=False)
       raise
-     reader=PageReader(page)
+     reader=PageReader(page,weekly=True,sort_mode=sort_mode) if weekly else PageReader(page)
      write(work/'browser-mode.json',{'extension_loaded':False,'extension_runtime_called':False,'headless':not a.headed,'browser_version':browser.browser.version})
      for state,path in states:
       if state['phase'] in ['addresses-saved','complete','downloading','packing','no-media']:continue
@@ -412,16 +551,26 @@ def main(argv=None):
       evidence=output/state['preset']['key'];evidence.mkdir(exist_ok=True)
       try:
        print(json.dumps({'stage':'prepare','preset':state['preset']['preset'],'date':a.date},ensure_ascii=False),flush=True)
-       proof=PresetUI(page,reader,0,json.loads(a.selectors.read_text()) if a.selectors else None,timeout=60).prepare(state['preset'],a.date,evidence)
+       proof=PresetUI(page,reader,0,json.loads(a.selectors.read_text()) if a.selectors else None,timeout=60).prepare(state['preset'],a.date,evidence, **({'approved_filter_sha256': a.approved_preset_sha256, 'sort_mode': sort_mode, 'use_preset_dates': a.weekly_use_preset_dates} if weekly else {}))
        context=reader.call('context')
        if state.get('context') and canonical(context)!=canonical(state['context']):raise Paused('恢复条件与原断点不符')
        if state.get('pending_page') or state.get('next_intent'):
         target=(state.get('next_intent') or state['pending_page'])['pageNumber']+(1 if state.get('next_intent') else 0)
-        if target!=proof['pageNumber']:
+        if weekly and a.weekly_use_preset_dates and target!=proof['pageNumber']:
+         restore_weekly_page(reader,state,proof)
+        elif target!=proof['pageNumber']:
          jumper=unique_visible(page.locator('.ant-pagination-options-quick-jumper input'),'恢复页码输入框')
          reader.safe();jumper.fill(str(target));jumper.press('Enter')
-       state['context']=context;state['phase']='collecting';write(path,state)
-       collect(reader,state,path,a.date,a.max_pages,a.sample_per_preset)
+       state['context']=context;state['phase']='collecting'
+       if weekly:
+        state['prepared_proof']=proof
+        state['prepared_image_sha256']=sha(evidence/'prepared.png')
+       write(path,state)
+       if weekly and proof['verified_empty']:
+        if state['rows'] or state.get('completed_pages'):raise Paused('已有采集证据，不能按空结果封账')
+        state.update(phase='addresses-saved',stop_reason='last-page');write(path,state)
+       else:
+        collect(reader,state,path,a.date,a.max_pages,a.sample_per_preset)
        print(json.dumps({'stage':'addresses-saved','preset':state['preset']['preset'],'addresses':sum(bool(r.get('url')) for r in state['rows']),'reason':state.get('stop_reason')},ensure_ascii=False),flush=True)
       except BaseException as error:
        state.update(phase='paused',pause_reason=type(error).__name__+': '+str(error).split('https://')[0][:180]);write(path,state)
@@ -434,10 +583,13 @@ def main(argv=None):
   # the durable URL ledger without re-reading Guangdada.
   for state,path in states:
    if a.command=='retry-failed':
-    failures=[r for r in state['rows'] if r.get('state')=='failed']
+    failures=[r for r in state['rows'] if (retryable_weekly_failure(r) if a.weekly_use_preset_dates
+                                          else r.get('state')=='failed')]
     if not failures:continue
     if state.get('archive'):state.setdefault('archive_history',[]).append(state.pop('archive'))
     state['download_revision']=state.get('download_revision',0)+1
+    if a.weekly_use_preset_dates:
+     state['retry_download_ad_ids'] = sorted({r['adId'] for r in failures})
     for r in failures:r.setdefault('download_attempts',[]).append({'state':r['state'],'reason':r.get('reason'),'at':dt.datetime.now(dt.timezone.utc).isoformat()})
     state['phase']='addresses-saved';write(path,state)
    if state.get('archive'):
@@ -456,4 +608,5 @@ def main(argv=None):
 
 if __name__=='__main__':
  try:raise SystemExit(main())
+ except ResourceBusy as error:print('采集等待共享资源：'+str(error));raise SystemExit(3 if error.weekly else 2)
  except (Paused,PreparationError) as error:print('采集已暂停：'+str(error));raise SystemExit(2)

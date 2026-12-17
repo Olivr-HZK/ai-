@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+AFIZZY_WEEKLY_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+exec "$AFIZZY_WEEKLY_ROOT/scripts/afizzy-python" -m ua_workflows.afizzy_weekly "$@"

@@ -11,7 +11,7 @@ import shlex
 import subprocess
 
 from . import social_chat_meme_style as meme
-from .guangdada_headless_ui import AVAILABLE_PRESETS, preset_scope_suffix, selected_presets
+from .guangdada_headless_ui import DAILY_PRESETS, preset_scope_suffix, selected_presets
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -116,7 +116,7 @@ def parser():
     p.add_argument('command', choices=['task', 'doctor', 'status', 'crawl', 'resume-crawl',
                                       'download-collected', 'prepare', 'pre-review'])
     p.add_argument('--date', type=target_date)
-    p.add_argument('--presets', nargs='+', choices=[p['key'] for p in AVAILABLE_PRESETS],
+    p.add_argument('--presets', nargs='+', choices=[p['key'] for p in DAILY_PRESETS],
                    help='默认使用每日预设；恢复旧批次时传入原范围')
     p.add_argument('--run-dir', type=Path)
     p.add_argument('--state-dir', type=Path, default=Path.home() / '.local/share/gdd-direct')

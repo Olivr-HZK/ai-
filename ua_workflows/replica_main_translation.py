@@ -304,7 +304,7 @@ class MainTranslationMixin:
             f['upload_stage']='dispatching';save_private(path,journal)
             value.update(stage='feishu_upload_intent',delivery_kind=value.get('delivery_kind','translation_multi'));self.state.put(rid,value)
             try:
-                token=upload_attachment(self.feishu,{'feishu':{'app_token':APP}},local,f['name'])
+                token=upload_attachment(self.feishu,{'feishu':{'app_token':self.state.scope.get('app_token', APP)}},local,f['name'])
                 if not isinstance(token,str) or not token:raise ValueError('Empty attachment token')
             except Exception as error:
                 f.update(upload_stage='unknown',upload_error=type(error).__name__);save_private(path,journal)

@@ -319,6 +319,17 @@ class ReplicaAPI:
                 'redirect_origin': target.scheme + '://' + target.netloc, 'cli_authenticated': False}
 
     def request(self, method, path, *, body=None, files=None, headers=None, safe_retry=False):
+        from .replica_submit_capacity import account_dispatch, is_dispatch
+        options = {'body': body, 'files': files, 'headers': headers, 'safe_retry': safe_retry}
+        if not is_dispatch(method, path):
+            return self._request(method, path, **options)
+        with account_dispatch(self, path, headers, body) as intent:
+            value = self._request(method, path, **options)
+            if intent and intent['job'] is None:
+                intent['job'] = self.validate_upload(value, intent['upload_id'])['ids'][0]
+            return value
+
+    def _request(self, method, path, *, body=None, files=None, headers=None, safe_retry=False):
         if not allowed(method, path):
             raise ReplicaError('unsupported_endpoint', 'Endpoint outside analysis / smart-Logo / translation workflow')
         swap = method == 'POST' and path.endswith('/actions/videos')

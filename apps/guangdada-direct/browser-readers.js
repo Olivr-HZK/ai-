@@ -1,13 +1,13 @@
 // Standalone page readers. Development-time rule reuse; no extension APIs/runtime.
 async ({method,args=[]}) => {
-async function collectMedia(showNumbers = false) {
+async function collectMedia(showNumbers = false, weekly = false) {
   const cards = [...document.querySelectorAll('.shadow-common-light.bg-white')]
     .filter(card => card.getClientRects().length > 0)
     .sort((a,b) => {
       const ar=a.getBoundingClientRect(), br=b.getBoundingClientRect();
       return Math.abs(ar.top-br.top)<4 ? ar.left-br.left : ar.top-br.top;
     });
-  if (!cards.length) throw new Error('未识别到展示广告素材卡片，请在广大大展示广告列表页使用。');
+  if (!cards.length && !weekly) throw new Error('未识别到展示广告素材卡片，请在广大大展示广告列表页使用。');
   const items = [], missing = [], cardKeys = [], cardDates = [];
   function visibleDate(card) {
     const ranges=[...String(card.innerText || '').matchAll(/(?<![\d-])(\d{4}-\d{2}-\d{2})\s*[~～至]\s*(\d{4}-\d{2}-\d{2})(?!\d)/g)];
@@ -101,7 +101,20 @@ async function collectMedia(showNumbers = false) {
       continue;
     }
     const candidates=video?[...new Set(videos.filter(u=>{try{const v=new URL(u);return ['http:','https:'].includes(v.protocol) && !v.username && !v.password && !/\.(m3u8|mpd|ts)$/i.test(v.pathname);}catch{return false;}}))].slice(0,4):[];
-    items.push({url:url.href, kind, cardIndex, adId:value.ad_key,...(candidates.length>1?{candidateUrls:candidates}:{})});
+    const originals = weekly && image ? [...new Set(resources.flatMap(resource => {
+      if (typeof resource?.image_url !== 'string' || !resource.image_url.trim()) return [];
+      try {
+        const parsed = new URL(resource.image_url);
+        return ['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password ? [parsed.href] : [null];
+      } catch { return [null]; }
+    }))] : [];
+    if (originals.includes(null)) {
+      missing.push({cardIndex, adId:value.ad_key, kind, reasonCode:'INVALID_MEDIA_URL', reason:'多图原素材中存在无效地址'});
+      continue;
+    }
+    items.push({url:url.href, kind, cardIndex, adId:value.ad_key,
+      ...(candidates.length>1?{candidateUrls:candidates}:{}),
+      ...(originals.length > 1 ? {originalImageUrls: originals} : {})});
   }
   if (showNumbers) {
     let toolbar = document.getElementById(toolbarId);
@@ -202,6 +215,19 @@ async function collectMedia(showNumbers = false) {
       }
       return [row];
     };
+    if (weekly) {
+      // The current toolbar marks its active control directly. Prefer that
+      // rendered state over CSS color while the toolbar transitions.
+      const marked = records.filter(row => row.nodes.some(node => node.classList.contains('text-primary')
+        && node.classList.contains('cursor-pointer')) && peers(row).length > 1);
+      if (marked.length > 1)
+        return {status:'ambiguous', selectedLabel:null, candidateCount:marked.length, evidence:null};
+      if (marked.length === 1) {
+        const label = marked[0].label;
+        return {status:label === '最新创意' ? 'confirmed' : 'other-sort', selectedLabel:label,
+          candidateCount:records.length, evidence:'toolbar-selected-class'};
+      }
+    }
     // A distinctive rendered accent is useful when a site's CSS token changes.
     // It needs a nearby alternative sort control with a neutral appearance.
     for(const row of records)if(row.state==='unknown' && row.accent && peers(row).some(p=>p.label!==row.label && !p.accent)){
@@ -293,8 +319,11 @@ function detailControl(action, expected) {
   if(action==='idle')return {visible:dialogVisible,adId:id || null};
   if(action==='close'){
     if(root && id===expected.adId){
-      const close=[...root.querySelectorAll('button')].find(b=>visible(b) && /^(Close|关闭)$/i.test(b.getAttribute('aria-label') || b.textContent.trim()));
-      if(close)close.click();else return {failure:'DETAIL_CLOSE_FAILED'};
+      const named=[...root.querySelectorAll('button')].filter(b=>visible(b) && /^(Close|关闭)$/i.test(b.getAttribute('aria-label') || b.textContent.trim()));
+      const icons=[...new Set([...root.querySelectorAll('button.ant-modal-close,.ant-modal-close-icon[aria-label="close"]')]
+        .filter(visible).map(node => node.closest('button') || node))];
+      const candidates=named.length?named:icons;
+      if(candidates.length===1)candidates[0].click();else return {failure:'DETAIL_CLOSE_FAILED'};
       if(expected.scroll)window.scrollTo(expected.scroll.x,expected.scroll.y);
       return {closed:true};
     }
@@ -490,7 +519,7 @@ function exportMetadata(metadata, adId) {
   return {schemaVersion:1,adId:clean(adId),fields,missingFields:keys.filter(k=>!fields[k]),warnings:(metadata.warnings || []).map(clean),detailFailure:clean(metadata.detailFailure)};
 }
 
-if(method==='scan'){ const s=await collectMedia(false);const e=readMetadataEvidence();for(const item of [...s.items,...s.missing]){const row=e.rows?.find(r=>r.adId===item.adId&&r.cardIndex===item.cardIndex);if(row)item.metadata=parseMetadata(row);}return s; }
+if(method==='scan'){ const s=await collectMedia(false,args[0] === 'weekly');const e=readMetadataEvidence();for(const item of [...s.items,...s.missing]){const row=e.rows?.find(r=>r.adId===item.adId&&r.cardIndex===item.cardIndex);if(row)item.metadata=parseMetadata(row);}return s; }
 const functions={access:pageAccess,context:collectionContext,pagination:pageControl,detail:detailControl};
 if(!functions[method])throw new Error('Unknown observation');return functions[method](...args);
 }

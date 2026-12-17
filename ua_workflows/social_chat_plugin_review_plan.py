@@ -93,6 +93,39 @@ def _components(rows, vectors, threshold):
     return list(clusters.values()), similarity
 
 
+def cluster_covers(today, history, vectors, threshold):
+    """Apply the same CLIP grouping to explicitly scoped current and historical media."""
+    all_groups, hist_groups = defaultdict(list), defaultdict(list)
+    for row in today: all_groups[row['group']].append(row)
+    for row in history: hist_groups[row['group']].append(row)
+    outcomes, survivors = {}, []
+    for identity, rows in sorted(all_groups.items()):
+        rows.sort(key=lambda r: (-r['value'], r['id']))
+        components, similarity = _components(rows, vectors, threshold)
+        reps = []
+        for members in components:
+            best = min(members, key=lambda i: (-rows[i]['value'], rows[i]['id']))
+            reps.append(rows[best])
+            for i in members:
+                outcomes[rows[i]['id']] = {'status': 'review_pending' if i == best else 'intraday_removed',
+                    'representative': rows[best]['id'], 'similarity_to_representative': float(similarity[i, best])}
+        hist = sorted(hist_groups[identity], key=lambda r: (r['day'], r['id']))
+        nodes = reps + hist
+        components, similarity = _components(nodes, vectors, threshold)
+        for members in components:
+            historical = [i for i in members if i >= len(reps)]
+            for i in members:
+                if i >= len(reps): continue
+                if historical:
+                    match = max(historical, key=lambda j: similarity[i, j])
+                    outcomes[nodes[i]['id']] = {'status': 'crossday_removed', 'historical_match': nodes[match]['id'],
+                        'matched_date': nodes[match]['day'], 'similarity': float(similarity[i, match]),
+                        'direct': bool(similarity[i, match] >= threshold)}
+                else:
+                    survivors.append(nodes[i])
+    return outcomes, survivors
+
+
 def plan(target, records, vectors, policy=None, product_mapping=None):
     """Inputs are ledger-checked local media; existing content decisions are ignored."""
     policy = validate_policy(policy or POLICY)
@@ -131,34 +164,7 @@ def plan(target, records, vectors, policy=None, product_mapping=None):
         (today if age == 0 else history).append(dict(row, group=identity))
         if age:
             coverage.add(row['day'])
-    all_groups, hist_groups = defaultdict(list), defaultdict(list)
-    for row in today: all_groups[row['group']].append(row)
-    for row in history: hist_groups[row['group']].append(row)
-    outcomes, survivors = {}, []
-    for identity, rows in sorted(all_groups.items()):
-        rows.sort(key=lambda r: (-r['value'], r['id']))
-        components, similarity = _components(rows, vectors, policy['threshold'])
-        reps = []
-        for members in components:
-            best = min(members, key=lambda i: (-rows[i]['value'], rows[i]['id']))
-            reps.append(rows[best])
-            for i in members:
-                outcomes[rows[i]['id']] = {'status': 'review_pending' if i == best else 'intraday_removed',
-                    'representative': rows[best]['id'], 'similarity_to_representative': float(similarity[i, best])}
-        hist = sorted(hist_groups[identity], key=lambda r: (r['day'], r['id']))
-        nodes = reps + hist
-        components, similarity = _components(nodes, vectors, policy['threshold'])
-        for members in components:
-            historical = [i for i in members if i >= len(reps)]
-            for i in members:
-                if i >= len(reps): continue
-                if historical:
-                    match = max(historical, key=lambda j: similarity[i, j])
-                    outcomes[nodes[i]['id']] = {'status': 'crossday_removed', 'historical_match': nodes[match]['id'],
-                        'matched_date': nodes[match]['day'], 'similarity': float(similarity[i, match]),
-                        'direct': bool(similarity[i, match] >= policy['threshold'])}
-                else:
-                    survivors.append(nodes[i])
+    outcomes, survivors = cluster_covers(today, history, vectors, policy['threshold'])
     counts = dict(Counter(o['status'] for o in outcomes.values()))
     missing = [(today_date - timedelta(days=i)).isoformat() for i in range(1, 8)
                if (today_date - timedelta(days=i)).isoformat() not in coverage]
