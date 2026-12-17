@@ -20,6 +20,8 @@ from ua_workflows import social_chat_crawl_report as report
 def collected_base(tmp_path_factory):
     tmp_path=tmp_path_factory.mktemp("direct-e2e")
     cfg=daily.load(daily.CONFIG);cfg['collection_mode']=direct.MODE
+    # This fixture exercises the historical direct-browser contract.
+    cfg.pop('content_safety_policy', None)
     daily.prepare('2026-10-21',tmp_path,cfg)
     Image.new('RGB',(16,24),'blue').save(tmp_path/'fixture.png')
     daily.save(tmp_path/'crawl-notice-start.json',dict(message_id='fixture-message',chat_id=cfg['crawl_start_notice']['chat_id'],mention_all=True,status='verified_by_send_response'))
@@ -91,12 +93,13 @@ def test_media_retry_budget_hash_cache_queue_lock_and_review_bridge(collected,mo
     state.begin(base);state.finish(base);assert state.status(base)['state']=='REVIEW_PENDING'
     with pytest.raises((ValueError,FileNotFoundError)):window.select(base,cfg)
     board=base/'fixture.png';observations=[]
-    for task in daily.load(base/'scope.json')['tasks']:
+    scope=daily.load(base/'scope.json')
+    for task in scope['tasks']:
         for f in (base/'tasks'/task['id']/'cards').glob('*.json'):
             c=daily.load(f)
             if c['first_discovered_date']!='2026-10-21' or c['media_type']=='试玩' or daily.is_relaunch(c):continue
             root=f.parent.parent;kind=c['media_type'];manifest=root/f'evidence/{"images" if kind=="图片" else "frames"}/{c["ad_id"]}/manifest.json';m=daily.load(manifest)
-            observations.append(dict(task=task['id'],ad_id=c['ad_id'],reason='Isolated fixture review',decision='keep',viewed_board='fixture.png',viewed_board_sha256=window.sha(board),media_manifest_sha256=window.sha(manifest),method='original_image' if kind=='图片' else 'sampled_frames',images_inspected=True,image_sha256s=[i['sha256'] for i in m.get('images',[])],frames_inspected=True,checks={'real_person_talking_head':False,'real_person_presence':'absent','primary_subject':'male'},review_policy='male-character-no-real-person-v1',style_tagging_version='character-style-v2',style_tags=['欧美写实'],style_reason='Isolated fixture: observed realistic lighting and facial rendering'))
+            observations.append(dict(task=task['id'],ad_id=c['ad_id'],reason='Isolated fixture review',decision='keep',viewed_board='fixture.png',viewed_board_sha256=window.sha(board),media_manifest_sha256=window.sha(manifest),method='original_image' if kind=='图片' else 'sampled_frames',images_inspected=True,image_sha256s=[i['sha256'] for i in m.get('images',[])],frames_inspected=True,checks={'real_person_talking_head':False,'real_person_presence':'absent','primary_subject':'male'},review_policy='male-character-no-real-person-v1',style_tagging_version=scope['style_tagging']['version'],style_tags=['欧美写实'],style_reason='Isolated fixture: observed realistic lighting and facial rendering'))
     # Exercise the actual mixed selector with an image and a non-speaking video.
     changed=copy.deepcopy(observations)
     for method in ('original_image','sampled_frames'):
@@ -126,7 +129,7 @@ def test_media_retry_budget_hash_cache_queue_lock_and_review_bridge(collected,mo
         window.select(base,cfg,persist=False)
     daily.save(base/'review_observations.json',observations);state.begin(base);state.finish(base);state.begin(base);state.finish(base)
     selected=daily.load(base/'selection.json');assert selected['counts']['eligible']==18 and selected['counts']['selected']==18
-    assert selected['style_tagging']['version']=='character-style-v2'
+    assert selected['style_tagging']['version']==scope['style_tagging']['version']
     assert all(c['style_tags']==['欧美写实'] for c in selected['items'])
     with state.tracked(base,'DELIVERY_PENDING'):result=delivery.sync(base,cfg,apply=False)
     assert result['status']=='prepared' and state.status(base)['state']=='SYNC_PENDING'

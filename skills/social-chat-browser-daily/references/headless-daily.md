@@ -1,5 +1,35 @@
 # Afizzy 03:00 执行手册
 
+## 2026-12-15 推荐分与推荐理由
+
+新批把配置中的 `recommendation_policy` 冻结到 scope。旧 scope 未启用时沿用原流程，不改历史选集或回执。推荐只给已入选素材排序参考，保留原估值排名、附件名和全部入选项，不触发复刻。
+
+使用 `ua_workflows.afizzy_recommender` 的平衡融合版。仅使用目标日前广大大每日最新的历史反馈，复刻需求类型含「替换logo」或「替换语言」为正样本。逻辑回归占 45%，梯度提升占 55%，前 50 名按同产品已出现次数降权。按日期、系统、广告 ID 匹配本地代理图，复用 embedding-cache 的 512 维 CLIP 向量。匹配或覆盖不足时沿用基础分。
+
+1. 原素材入表前用 `resolve_recommendation_fields(schema, scope["recommendation_policy"]["field_ids"])` 核验推荐分（数字）、推荐理由（文本）的 ID、名称、类型。缺失或不符时停止，禁止自动建列。
+2. 生成完整业务字段列表 desired，含目标日期、唯一键、平台、来源和审核字段。可在评分副本附加 source_attachment_sizes。对整批调用 `plan_recommendations(client, route, schema, scope, desired)`，按唯一键将返回的两列合入对应记录，保存完整计划后再分批写入。中断续接使用原计划，禁止把辅助字段写入主表。
+3. 新建独立 Feishu 会话，读回本批原记录并调用 `verify_recommendations(rows, plan)`。分差须小于 1e-6，理由逐字相同，原业务列和附件仍须按原流程核验。全部通过才登记已交付。
+
+## 2026-12-07 色情meme保留与风格标签
+
+新批实际 scope 优先于早期调度摘要中的 v2 文案。按 [色情meme保留规则](content-review.md#2026-12-07-色情meme保留与风格标签) 完成封面候选复核，再用 `validate_review`、`validate_style` 校验。入表预检的 `meme_style_fields` 写入既有多选字段 `fld8kXWgtX`，与原附件同次写入并独立读回。
+
+## 2026-12-03 新素材内容筛选（优先于旧内容规则）
+
+2026-12-03 最新规则将内容风险用于标注。原本满足主体、女频、真人排除、尺寸、重投、语言及模板等规则的素材继续入选，使用风险高、中、低与风险待核均不影响入选。
+
+实际检查视频六帧或全部原图，结合画面文字与口播。裸露、带性意味的束缚支配、儿童/低龄角色（如小哈利和小马尔福）和性化暗示分别用 `nudity`、`bdsm`、`minor_related`、`sexualized_content` 的 `present/absent/uncertain` 记录。剧情调性使用 `warm_wholesome=yes/no/uncertain`。前四项任一明确存在为高。其余有不符温暖清水或待核为中。其余为低。普通项圈和服饰需结合情境。年龄依据不足用 `uncertain`。逐条记录实际证据 `content_safety_evidence`、版本 `usage-risk-label-v2` 及全部原件 SHA256 `safety_source_sha256s`。风险检查不更改原内容 `decision`。
+
+视频还要核验 `dynamic_watermark=present/absent/uncertain`。叠加水印在正片中漂移、跳位、反复闪现或改变透明度等，确认后直接标高。记录水印内容、时间点和实际变化。先比对视频分布帧，证据不足时补帧或播放相关原段。固定水印、字幕、普通界面元素、片尾品牌卡或整体切镜不据此标高。无法核清记 `uncertain`，按其他证据标高或中。静态图片标 `absent`，说明静态图不适用。
+
+新批在 scope 固定此规则，已入表的历史结果按原回执读取。新入表先验证选集与原件，输出的 `usage_risk_fields` 是逐条计算的飞书字段计划：
+
+```sh
+scripts/afizzy-python -m ua_workflows.social_chat_content_policy --run-dir "RUN" --output "RUN/content-safety-before-ingestion.json"
+```
+
+写入前使用 `resolve_usage_risk_field(schema)` 核对主表「使用风险」为单选且选项恰为高、中、低。写每条原素材时以 `usage_risk_fields(scope["content_safety_policy"], item)` 生成单选值，并入同一记录的 `fields` 和写入意图。独立读回以原选集重新计算并校验该列。常规与限大小附件上传均传 `review=item["review"]`，完整选集预检核对全部原件哈希；单个附件和缓存 token 校验绑定原文件。没有把握时填写待核依据，计算结果为中；审核缺失先补证据。
+
 `automation-3` 在 `replica-listener` 项目每天新开执行会话。执行日 R 取北京时间原定 03:00 所属日，素材日 D 固定为 R 的前一天。管理会话里的 `5-30` 每天在 04:00、05:00、06:00 检查同一批次。迟到、跨日或接管沿用原日期、scope 和断点。日期存疑先核对，不补跑历史。
 
 ## 1. 环境与恢复
@@ -36,7 +66,7 @@ caffeinate -i -s scripts/afizzy-python -m ua_workflows.guangdada_direct run \
 1. 根据原包和采集摘要建立规范索引与未审核 scope。定时批次按真实采集来源登记，手动 ZIP 的 `prepare` 入口不适用。
 2. 按原文件显示尺寸先排横屏，保留方形和竖屏。视频考虑旋转和像素宽高比，图片考虑 EXIF。多图逐张去横图，有剩余才继续。尺寸不明留待核，排除与待核绑定原件哈希。再剔明确重投，重投未知按未知记账。
 3. 将已核实同产品的 iOS 与 Android 合并做 CLIP 0.9 日内及前七自然日封面去重。冻结产品映射，保留原 App ID 与系统，不猜测别名。历史使用同一模型指纹，缺日留账。输入、缓存和审核队列见 [预筛规则](pre-review.md)。
-4. 实际查看视频六个分布帧或全部原图。按 `male-display-female-oriented-no-real-person-v2` 核验男性有意义展示及女频恋爱陪伴诉求，排除真人角色和女性主体，同时记录风格、模板和原件证据。存疑补看，仍不明确则待核。
+4. 实际查看视频六个分布帧或全部原图。按本批 scope 核验主体、女频诉求和真人证据，按本文顶部新批规则保留并打标色情meme，同时记录风格、模板和原件证据。存疑补看，仍不明确则待核。
 5. 新批固定 `previous-day-delivered-cross-platform-v4`。用 `load_delivered_history(前日目录, current=row, scope=scope)` 取 D−1 已独立核验入表的同产品原素材，包含 `delivered-supplements.json` 的已核验补入项。跨端按实际画面结构、动作和核心对白比对。缺证据只将受影响项待核，只有独立确认本产品前日零入表才能建立新基线。剔除与前日同模板的当天项，日内用 `representatives(records, scope=scope)` 每组留最高展示估值代表。判例与原件补证见 [内容与模板审核](content-review.md)。
 6. 全部合格代表按估值降序交付。主语言优先取主要画面文字，辅以 OCR 和完整音轨。无主文案时取有效口播，品牌、界面小字和背景歌不决定语言。逐项留证，校验精选 ZIP 并保存次日所需封面向量。
 
@@ -58,6 +88,8 @@ scripts/afizzy-python -m ua_workflows.afizzy_daily_report send --run-dir "data/a
 ```
 
 日报使用现有飞书和企微渠道、`minimal-v4` 样式和当日名称及地区快照。两端各发一次，显示 D 的总上新、实际入表、逐竞品双端合并明细及素材表入口。上新只计五组范围内首次发现日为 D 的广告，含下载缺失及 Playable，日期外截止卡不计。失败、剔除和待核明细留在日账。只发送正式日报，无启动消息、测试消息或 @全体。
+
+目标日从 2026-11-23 起，日报按飞书「竞品List维护」的「竞品名称」归并名称。匹配使用该表的别名、已有名称映射及实际名称栏中显示的商店 ID。首次准备日报时保存当日名称映射，两端从同一份日报数据展示名称和计数。
 
 同一素材日必须同时具备以下凭证才记交付完成：
 

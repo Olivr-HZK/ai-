@@ -261,6 +261,8 @@ def select(run_dir, config, persist=True):
     result = {'producer': 'social-chat-mixed-window/v1', 'status': 'ready', 'scope_sha256': fingerprint, 'target_date': scope['target_date'], 'generated_at': datetime.now(timezone.utc).isoformat(), 'run_dir': str(base), 'task_count': len(checklist), 'ranking': ranking, 'counts': {**counts, 'raw': len(cards), 'eligible': len(candidates), 'selected': len(selected)}, 'items': selected}
     if scope.get('style_tagging') is not None:
         result['style_tagging'] = scope['style_tagging']
+    if scope.get('content_safety_policy') is not None:
+        result['content_safety_policy'] = scope['content_safety_policy']
     if not persist:
         return result
     daily.save(base / 'selection.json', result)

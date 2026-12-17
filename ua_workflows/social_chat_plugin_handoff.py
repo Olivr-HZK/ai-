@@ -78,6 +78,14 @@ def prepare(target, run_dir, config, source_zips=(), execution_origin='manual'):
         'collection_complete_21_apps': False, 'auto_browser_collection': False,
         'auto_retry_downloads': False, 'replication_trigger': 'manual', 'feishu': config['feishu']}
     if not existing:
+        if config.get('recommendation_policy'):
+            scope['recommendation_policy'] = json.loads(json.dumps(config['recommendation_policy']))
+        if config.get('content_safety_policy') is not None:
+            from ua_workflows.social_chat_content_policy import safety_policy_for
+            safety = config['content_safety_policy']
+            if safety != safety_policy_for(safety.get('version')):
+                raise ValueError('Unsupported content safety policy')
+            scope['content_safety_policy'] = json.loads(json.dumps(safety))
         from ua_workflows.social_chat_product_identity import load_default_mapping
         if scope['processing_policy'].get('identity_scope') == 'verified_product_across_os':
             scope['cross_platform_product_mapping'] = load_default_mapping()
@@ -109,11 +117,14 @@ def prepare(target, run_dir, config, source_zips=(), execution_origin='manual'):
             if not reference_path.is_file() or sha(reference_path) != reference['sha256']:
                 raise ValueError('Approved image replication brand reference changed or is missing')
             scope['image_replication_after_ingestion'] = json.loads(json.dumps(replication))
+    from ua_workflows import social_chat_meme_style as meme
     from ua_workflows.social_chat_content_policy import policy_for, PLUGIN_COMPANION, PLUGIN_FEEDBACK
     content_policy = scope['content_review_policy']
-    if content_policy.get('version') not in (PLUGIN_COMPANION, PLUGIN_FEEDBACK) or content_policy != policy_for(content_policy.get('version')):
+    if content_policy.get('version') not in (PLUGIN_COMPANION, PLUGIN_FEEDBACK, meme.CONTENT_VERSION) or content_policy != policy_for(content_policy.get('version')):
         raise ValueError('Unsupported plugin handoff content policy')
     validate_style_policy(scope['style_tagging'])
+    if (content_policy['version'] == meme.CONTENT_VERSION) != (scope['style_tagging']['version'] == meme.STYLE_VERSION):
+        raise ValueError('Meme content and style policies must be pinned together')
     processing = scope.get('processing_policy')
     if processing is not None:
         validate_policy(processing)
@@ -148,6 +159,9 @@ def prepare(target, run_dir, config, source_zips=(), execution_origin='manual'):
 视频实际解码、抽六帧并查看，图片逐原图解码/查看，记录决定、理由、证据哈希；六帧不称完整审听。
 通过项同次按scope固定风格版本打标，合并按展示估值降序取scope.ranking规定的前100条（不足取实际通过数）。'''
     review_steps += '\n本批固定交付范围：' + label(scope['ranking']) + '。展示估值只决定排序和同模板代表；不隐式套用前100/前10%限制。'
+    if scope.get('content_safety_policy'):
+        from ua_workflows.social_chat_content_policy import review_instructions
+        review_steps += '\n' + review_instructions(scope['content_safety_policy'])
     if scope.get('media_orientation_policy'):
         review_steps = review_steps.replace('第一道筛选直接按插件报告中的明确重投标签剔除', '第一道先按原文件显示尺寸剔除横屏、暂缓尺寸未知项，并按插件报告中的明确重投标签剔除')
         review_steps = review_steps.replace('对全部已下载非重投素材做日内向量去重', '对第一道通过的已下载素材做日内向量去重')
@@ -186,7 +200,10 @@ def prepare(target, run_dir, config, source_zips=(), execution_origin='manual'):
     review_steps += '''
 2026-11-03最新规则：原素材采集、筛选和入表核验后结束，保存待复刻清单并记awaiting_manual_trigger。视频与图片复刻改为用户手动触发；历史scope的自动启用标记不构成新启动授权。需求池手动状态触发规则以当前用户确认的配置为准，未确认前不得提交。启动后内部继续自动排队、核验和结果回填。
 用户手动启动后，按skills/social-chat-browser-daily/references/image-replication.md或视频CLI处理明确选中的记录，不重复付费或覆盖原素材。'''
-    if content_policy['version'] == PLUGIN_FEEDBACK:
+    if content_policy['version'] == meme.CONTENT_VERSION:
+        content_rule = meme.REVIEW_GUIDE
+        review_steps += '\n' + meme.COVER_GUIDE
+    elif content_policy['version'] == PLUGIN_FEEDBACK:
         content_rule = ('男性角色有意义展示、女频恋爱/伴侣陪伴相关；明确真人角色出现即排除，视频/照片/静态图均适用，不以主持或口播为前提。'
                         '女性主体不能靠附带男性镜头通过；男性身份结合角色设定、对白、外观与上下文，不按女仆服等服饰判性别。'
                         '单独操作手机的手部沿原范围，不因本次反馈新增手部排除；写实AI/兽人不自动当真人。'

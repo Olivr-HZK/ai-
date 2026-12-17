@@ -3,6 +3,36 @@ name: social-chat-browser-daily
 description: 在ua素材项目执行Afizzy 03:00无头日流程或接收手动插件ZIP；按原尺寸、重投、封面和模板去重及内容/语言审核，合格原素材入表核验后发送唯一日报。复刻只在用户明确要求后执行。
 ---
 
+## 2026-12-15 推荐分与推荐理由
+
+新批把配置中的 `recommendation_policy` 冻结到 scope。旧 scope 未启用时沿用原流程，不改历史选集或回执。推荐只给已入选素材排序参考，保留原估值排名、附件名和全部入选项，不触发复刻。
+
+使用 `ua_workflows.afizzy_recommender` 的平衡融合版。仅使用目标日前广大大每日最新的历史反馈，复刻需求类型含「替换logo」或「替换语言」为正样本。逻辑回归占 45%，梯度提升占 55%，前 50 名按同产品已出现次数降权。按日期、系统、广告 ID 匹配本地代理图，复用 embedding-cache 的 512 维 CLIP 向量。匹配或覆盖不足时沿用基础分。
+
+1. 原素材入表前用 `resolve_recommendation_fields(schema, scope["recommendation_policy"]["field_ids"])` 核验推荐分（数字）、推荐理由（文本）的 ID、名称、类型。缺失或不符时停止，禁止自动建列。
+2. 生成完整业务字段列表 desired，含目标日期、唯一键、平台、来源和审核字段。可在评分副本附加 source_attachment_sizes。对整批调用 `plan_recommendations(client, route, schema, scope, desired)`，按唯一键将返回的两列合入对应记录，保存完整计划后再分批写入。中断续接使用原计划，禁止把辅助字段写入主表。
+3. 新建独立 Feishu 会话，读回本批原记录并调用 `verify_recommendations(rows, plan)`。分差须小于 1e-6，理由逐字相同，原业务列和附件仍须按原流程核验。全部通过才登记已交付。
+
+## 2026-12-07 色情meme保留与风格标签
+
+新批按冻结的 `male-display-female-oriented-meme-v3` 和 `character-style-v3` 执行 [色情meme保留规则](references/content-review.md#2026-12-07-色情meme保留与风格标签)。规则覆盖封面去重前后复核、联合审核准入及原素材「风格标签」独立读回。旧批沿原 scope。
+
+## 2026-12-03 新素材内容筛选（优先于旧内容规则）
+
+2026-12-03 最新规则将内容风险用于标注。原本满足主体、女频、真人排除、尺寸、重投、语言及模板等规则的素材继续入选，使用风险高、中、低与风险待核均不影响入选。
+
+实际检查视频六帧或全部原图，结合画面文字与口播。裸露、带性意味的束缚支配、儿童/低龄角色（如小哈利和小马尔福）和性化暗示分别用 `nudity`、`bdsm`、`minor_related`、`sexualized_content` 的 `present/absent/uncertain` 记录。剧情调性使用 `warm_wholesome=yes/no/uncertain`。前四项任一明确存在为高。其余有不符温暖清水或待核为中。其余为低。普通项圈和服饰需结合情境。年龄依据不足用 `uncertain`。逐条记录实际证据 `content_safety_evidence`、版本 `usage-risk-label-v2` 及全部原件 SHA256 `safety_source_sha256s`。风险检查不更改原内容 `decision`。
+
+视频还要核验 `dynamic_watermark=present/absent/uncertain`。叠加水印在正片中漂移、跳位、反复闪现或改变透明度等，确认后直接标高。记录水印内容、时间点和实际变化。先比对视频分布帧，证据不足时补帧或播放相关原段。固定水印、字幕、普通界面元素、片尾品牌卡或整体切镜不据此标高。无法核清记 `uncertain`，按其他证据标高或中。静态图片标 `absent`，说明静态图不适用。
+
+新批在 scope 固定此规则，已入表的历史结果按原回执读取。新入表先验证选集与原件，输出的 `usage_risk_fields` 是逐条计算的飞书字段计划：
+
+```sh
+scripts/afizzy-python -m ua_workflows.social_chat_content_policy --run-dir "RUN" --output "RUN/content-safety-before-ingestion.json"
+```
+
+写入前使用 `resolve_usage_risk_field(schema)` 核对主表「使用风险」为单选且选项恰为高、中、低。写每条原素材时以 `usage_risk_fields(scope["content_safety_policy"], item)` 生成单选值，并入同一记录的 `fields` 和写入意图。独立读回以原选集重新计算并校验该列。常规与限大小附件上传均传 `review=item["review"]`，完整选集预检核对全部原件哈希；单个附件和缓存 token 校验绑定原文件。没有把握时填写待核依据，计算结果为中；审核缺失先补证据。
+
 **当前定时入口**：北京时间 03:00 在 `replica-listener` 项目新开当天执行会话。04:00、05:00、06:00 从管理会话检查同一批次，有需要就派回当天会话续接。日账保存会话绑定和断点。执行、接管及交付规则见[无头日流程](references/headless-daily.md)。
 
 **2026-11-20当前模板规则优先**：新批固定`previous-day-delivered-cross-platform-v4`。保留11月16日已确认的前日参考范围：仅前一天独立核验已入表的原素材及已核验补入项；读取`load_delivered_history(前日目录, current=row, scope=scope)`，依原回执及附件证据核验。已核实同产品双端合并比较前日模板，日内调用`representatives(records, scope=scope)`仅留同模板最高估值；不再先按os拆组或把系统拼入template_key。保留实际app/app_id/os，交付行的app_name/platform同样支持。已核验本产品前日零入表可建新基线；读取失败、坏哈希、已入表原件缺失或身份冲突仍待核。旧scope版本及旧交付保持原样；历史全部已确认模板库策略仅供其原scope使用。

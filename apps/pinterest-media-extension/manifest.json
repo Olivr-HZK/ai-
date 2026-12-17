@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Pinterest · 图片采集打包",
+  "version": "0.7.0",
+  "description": "从 Pinterest 站内任意有图片的页面点选或自动滚动收集图片，按赞筛选并保存来源、打包 ZIP。",
+  "minimum_chrome_version": "120",
+  "permissions": ["activeTab", "scripting", "storage", "downloads", "offscreen", "unlimitedStorage"],
+  "optional_host_permissions": ["https://i.pinimg.com/*", "https://www.pinterest.com/*"],
+  "background": {"service_worker": "background.js", "type": "module"},
+  "action": {"default_popup": "popup.html", "default_title": "Pinterest 图片采集"}
+}

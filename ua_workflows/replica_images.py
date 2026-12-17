@@ -20,6 +20,7 @@ ENDPOINT = 'https://video-lab.upupup.today'
 WORKFLOW = 'preset_image_editing'
 PROVIDER = 'model-api-router'
 MODEL = 'gpt-image-2'
+SUBMISSION_PROVIDER = 'apimart'
 REFERENCE = PROJECT_ROOT / 'skills/social-chat-browser-daily/assets/afizzy-approved-brand.png'
 IMAGE_SUFFIXES = {'.png', '.jpg', '.jpeg', '.webp'}
 PROMPT = ('图片1是需要编辑的竞品原图，图片2仅作为已认可的Afizzy应用图标和小写afizzy品牌字标参考。'
@@ -110,7 +111,7 @@ class VideoLab:
         if self._contract is not None:
             return self._contract
         contract = self.call('workflow', 'authoring-contract', WORKFLOW)
-        models = (contract.get('model_options_by_provider') or {}).get(PROVIDER) or []
+        models = (contract.get('model_options_by_provider') or {}).get(SUBMISSION_PROVIDER) or []
         if (contract.get('workflow_id') != WORKFLOW or not (contract.get('availability') or {}).get('workflow_available')
                 or not any(m.get('value') == MODEL and m.get('available') is True for m in models)):
             raise ReplicaError('model_unavailable', 'Video Lab does not advertise the requested gpt-image-2 model; no fallback')
@@ -250,6 +251,11 @@ def advance_image(item, client, root, output_dir, persist):
         # a task. Do not gate creation on the slower discovery endpoints.
         params_file = Path(root)/'params'/(item['key']+'.json')
         submitted_params=_snapshot_images(item,root)
+        # Keep the frozen plan compatible with old checkpoints. APIMart is the
+        # current GPT Image 2 route that accepts the source and brand reference.
+        submitted_image = submitted_params['generation_config']['image']
+        submitted_image['provider'] = SUBMISSION_PROVIDER
+        submitted_image.pop('size', None)
         save_private(params_file, submitted_params)
         item.update(stage='submitting', submission_request_id=str(uuid.uuid4()))
         item['submitted_params']=submitted_params

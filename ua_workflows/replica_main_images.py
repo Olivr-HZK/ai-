@@ -70,6 +70,15 @@ class DeferredReplica:
             self.client = client
         return getattr(self.client, name)
 
+    def download_plan(self, *args, **kwargs):
+        try:
+            return self.__getattr__('download_plan')(*args, **kwargs)
+        except ReplicaError as error:
+            if error.code != 'authentication_required':
+                raise
+        self.client = None
+        return self.__getattr__('download_plan')(*args, **kwargs)
+
 
 class MainImagesMixin:
     def __init__(self, state, settings, *args, image_client_factory=None, **kwargs):

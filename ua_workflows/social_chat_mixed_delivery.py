@@ -14,6 +14,9 @@ from pathlib import Path
 from ua_workflows import social_chat_browser_daily as daily
 from ua_workflows import social_chat_mixed_window as window
 from ua_workflows.social_chat_attachments import DEFAULT_ATTACHMENT_FIELD, LEGACY_ATTACHMENT_FIELDS, configured_name, resolve_field
+from ua_workflows.social_chat_content_policy import (
+    USAGE_RISK_FIELD, resolve_usage_risk_field, usage_risk_fields, uses_risk_labels,
+)
 
 EXTRA_FIELDS = [('素材类型', 3), ('图片链接', 15), (DEFAULT_ATTACHMENT_FIELD, 17), ('风格标签', 4)]
 
@@ -67,11 +70,17 @@ def fields(selection, card):
             url = next((x.get('href') if isinstance(x, dict) else x for x in externals if 'youtu' in str(x)), None)
         common['视频链接'] = {'text': '查看视频来源', 'link': url} if url else None
     common[selection.get('attachment_field', DEFAULT_ATTACHMENT_FIELD)] = []
+    common.update(usage_risk_fields(selection.get('content_safety_policy'), card))
+    if selection.get('recommendation_policy') and ('推荐分' in card or '推荐理由' in card):
+        from ua_workflows.afizzy_recommender import recommendation_fields
+        common.update(recommendation_fields(card))
     return common
 
 def verify(rows, desired, attachment_field=DEFAULT_ATTACHMENT_FIELD):
     by_key = {}
     kinds = dict(daily.FIELDS + EXTRA_FIELDS + [(n, 17) for n in LEGACY_ATTACHMENT_FIELDS] + [(attachment_field, 17)])
+    kinds[USAGE_RISK_FIELD] = 3
+    kinds.update({'推荐分': 2, '推荐理由': 1})
     for row in rows:
         key = daily.text_field(row['fields'].get('唯一键'))
         if key:
@@ -93,6 +102,11 @@ def verify(rows, desired, attachment_field=DEFAULT_ATTACHMENT_FIELD):
             elif kind == 17:
                 same = {x['file_token'] for x in (got or [])} == {x['file_token'] for x in value}
                 same = same and all(x.get('size', 0) > 0 for x in (got or []))
+            elif name == '推荐分':
+                try:
+                    same = abs(float(got) - value) < 1e-6
+                except (TypeError, ValueError):
+                    same = False
             elif kind == 2:
                 try:
                     same = math.isfinite(float(got)) and math.isclose(float(got), value, rel_tol=1e-12)
@@ -142,11 +156,13 @@ def upload(client, config, path, name):
     return upload_media(client, config, path, name)['file_token']
 
 
-def upload_selected(client, config, path, *, target_date, sequence, advertiser, source_sha256, cache, part=None):
+def upload_selected(client, config, path, *, target_date, sequence, advertiser, source_sha256, cache, part=None, review=None):
     """Reusable by plugin handoff and mixed daily delivery; cache includes the filename."""
     from ua_workflows.social_chat_media_names import media_filename
     path = Path(path)
     window.require(window.sha(path) == source_sha256, 'Media changed before upload')
+    from ua_workflows.social_chat_content_policy import require_safe_admission
+    require_safe_admission(config.get('content_safety_policy'), review, [source_sha256], allow_subset=True)
     from ua_workflows.social_chat_media_orientation import require_non_landscape
     orientation = require_non_landscape(path, source_sha256)
     name = media_filename(target_date, sequence, advertiser, path.suffix, part)
@@ -220,6 +236,11 @@ def delivery(base, result, candidates):
 def sync(run_dir, config, client=None, apply=False):
     base = Path(run_dir).resolve()
     result = window.select(base, config)  # Always revalidate actual evidence.
+    from ua_workflows.social_chat_content_policy import validate_selection_safety
+    policy = config.get('content_safety_policy')
+    validate_selection_safety(policy, result)
+    if uses_risk_labels(policy):
+        result['content_safety_policy'] = policy
     from ua_workflows.social_chat_media_orientation import inspect_media
     orientation_checks = []
     for card in result['items']:
@@ -231,13 +252,44 @@ def sync(run_dir, config, client=None, apply=False):
                    'Landscape or unverified media dimensions before ingestion')
     if apply:
         client = client or daily.Feishu()
-        attachment_field = resolve_field(config, client.listing(daily.table_route(config) + '/fields'))['field_name']
+        schema = client.listing(daily.table_route(config) + '/fields')
+        attachment_field = resolve_field(config, schema)['field_name']
+        if uses_risk_labels(policy):
+            resolve_usage_risk_field(schema)
     else:
         attachment_field = configured_name(config)
     result['attachment_field'] = attachment_field
+    frozen = daily.load(base / 'scope.json') if (base / 'scope.json').exists() else {}
+    recommendation = frozen.get('recommendation_policy') or result.get('recommendation_policy')
+    supplied = any('推荐分' in card or '推荐理由' in card for card in result['items'])
+    if supplied and not recommendation and not frozen:
+        recommendation = config.get('recommendation_policy')
+    if recommendation:
+        result['recommendation_policy'] = recommendation
+        if apply:
+            from ua_workflows.afizzy_recommender import resolve_recommendation_fields
+            resolve_recommendation_fields(schema, recommendation.get('field_ids'))
     candidates = daily.load(base / 'all_candidates.json')
     out = delivery(base, result, candidates)
     desired = [fields(result, c) for c in result['items']]
+    if recommendation and desired:
+        if supplied:
+            window.require(all('推荐分' in f and '推荐理由' in f for f in desired), 'Partial recommendations')
+        elif apply:
+            from ua_workflows.afizzy_recommender import plan_recommendations
+            targets = []
+            for f, card in zip(desired, result['items']):
+                paths = ([i['path'] for i in card['image_files']] if card['media_type'] == '图片'
+                         else [card['local_source']])
+                sizes = [(Path(card['source_collection']) / p).stat().st_size for p in paths]
+                targets.append({**f, 'source_attachment_sizes': sizes, 'platform': card.get('platform'),
+                                'proxy_sha256': card.get('proxy_sha256')})
+            plan = plan_recommendations(client, daily.table_route(config), schema, result, targets)
+            for f in desired:
+                f.update(plan[f['唯一键']])
+    from ua_workflows import social_chat_meme_style as meme
+    if apply and any(meme.LABEL in field.get(meme.STYLE_FIELD, []) for field in desired):
+        meme.resolve_field(schema)
     daily.save(base / 'feishu-pending.json', {'target_date': result['target_date'], 'records': desired})
     if not apply:
         return {'status': 'prepared', 'selected': len(desired), 'delivery': str(out)}
@@ -271,7 +323,8 @@ def sync(run_dir, config, client=None, apply=False):
         tokens = []
         for n, (path, digest, ext) in enumerate(sources, 1):
             named = upload_selected(client, config, path, target_date=result['target_date'], sequence=sequence,
-                advertiser=card['app_name'], source_sha256=digest, cache=cache, part=n if len(sources) > 1 else None)
+                advertiser=card['app_name'], source_sha256=digest, cache=cache, part=n if len(sources) > 1 else None,
+                review=card.get('review'))
             daily.save(receipt_path, cache)
             named_attachments.setdefault(f['唯一键'], []).append(named)
             tokens.append({'file_token': named['file_token']})
@@ -290,7 +343,9 @@ def sync(run_dir, config, client=None, apply=False):
     retire = [{'record_id': r['record_id'], 'fields': {'当前入选': False}} for r in verified if is_daily_row(r, result['target_date']) and r['fields'].get('当前入选') is True and daily.text_field(r['fields'].get('唯一键')) not in keys]
     for start in range(0, len(retire), 100):
         client.call('POST', route + '/records/batch_update', json={'records': retire[start:start + 100]})
-    final = client.listing(route + '/records'); verify(final, desired, attachment_field)
+    reader = daily.Feishu() if recommendation and desired else client
+    final = reader.listing(route + '/records')
+    verify(final, desired, attachment_field)
     verify_attachment_names(final, named_attachments, attachment_field)
     daily.save(base / 'attachment-name-readback.json', {'verified': True, 'records': named_attachments})
     active = [r for r in final if is_daily_row(r, result['target_date']) and r['fields'].get('当前入选') is True]

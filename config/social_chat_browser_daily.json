@@ -1,4 +1,26 @@
 {
+  "recommendation_policy": {
+    "version": "logo-swap-balanced-blend-v1",
+    "field_ids": {
+      "推荐分": "fldxqLSDun",
+      "推荐理由": "fldPHMxntv"
+    },
+    "score_field": "推荐分",
+    "reason_field": "推荐理由",
+    "positive_any": [
+      "替换logo",
+      "替换语言"
+    ],
+    "training_start": "2026-11-03",
+    "weights": {
+      "logistic": 0.45,
+      "hist_gradient_boosting": 0.55
+    },
+    "diversity_top_k": 50,
+    "penalty_per_seen": 0.025,
+    "high_risk_penalty": 0.025,
+    "clip": "可选本地512维向量，训练和目标覆盖均至少20%，正负各至少2条，同模型，权重0.075，缺失沿用基础分"
+  },
   "competitor_list": "config/social_chat_browser_competitors.json",
   "timezone": "Asia/Shanghai",
   "execution": "manual",
@@ -7,14 +29,15 @@
     "mode": "manual_zip",
     "processing_policy_version": "dedupe-first-joint-review-v3",
     "content_review_policy": {
-      "version": "male-display-female-oriented-no-real-person-v2",
+      "version": "male-display-female-oriented-meme-v3",
       "male_display": "required",
       "female_oriented_appeal": "required",
       "real_person": "exclude",
       "female_primary": "exclude",
       "gender_evidence": "context_not_costume",
       "hands_only": "retain_existing_scope",
-      "uncertain": "not_admitted"
+      "uncertain": "not_admitted",
+      "meme_format": "review_and_keep_confirmed"
     },
     "auto_browser_collection": false,
     "auto_retry_downloads": false,
@@ -95,7 +118,7 @@
     "subject": "male_primary"
   },
   "style_tagging": {
-    "version": "character-style-v2",
+    "version": "character-style-v3",
     "tags": [
       "日式漫画",
       "韩式漫画",
@@ -106,7 +129,8 @@
       "数字插画",
       "3D角色",
       "混合风格",
-      "待确认"
+      "待确认",
+      "色情meme"
     ],
     "required_for_keep": true
   },
@@ -267,5 +291,11 @@
     "mixed_images": "exclude_landscape_images_keep_other_originals",
     "evidence": "source_sha256_size_probe_or_decoded_dimensions",
     "history": "new_screening_scopes_only"
+  },
+  "content_safety_policy": {
+    "version": "usage-risk-label-v2",
+    "field": "使用风险",
+    "levels": ["高", "中", "低"],
+    "evidence": "source_sha256_bound_visual_text_audio"
   }
 }

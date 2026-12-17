@@ -40,7 +40,7 @@ class Lab:
             assert intent['submission_request_id']==args[args.index('--submission-request-id')+1]
             assert uuid.UUID(intent['submission_request_id'])
             params=json.loads(Path(args[args.index('--params-file')+1]).read_text())
-            assert params['generation_config']['image']['provider']==PROVIDER
+            assert params['generation_config']['image']['provider']=='apimart'
             assert params['generation_config']['image']['model']==MODEL
             assert params['task_config']['execution_count']==1
             if self.lost:raise ReplicaError('result_unknown','Lost task receipt')

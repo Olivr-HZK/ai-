@@ -171,7 +171,12 @@ def plan(target, records, vectors, policy=None, product_mapping=None):
             'review_certified': False}
 
 
-def prepare_queue(target, index, cache, output, policy=None, history_vector_pack=None, orientation_policy=None, product_mapping=None):
+def prepare_queue(target, index, cache, output, policy=None, history_vector_pack=None, orientation_policy=None,
+                  product_mapping=None, content_safety_policy=None, content_review_policy=None, meme_cover_review=None):
+    if content_safety_policy is not None:
+        from ua_workflows.social_chat_content_policy import safety_policy_for
+        if content_safety_policy != safety_policy_for(content_safety_policy.get('version')):
+            raise ValueError('Unsupported content safety policy')
     policy = validate_policy(policy or POLICY)
     if policy == POLICY and product_mapping is None:
         from ua_workflows.social_chat_product_identity import load_default_mapping
@@ -225,6 +230,38 @@ def prepare_queue(target, index, cache, output, policy=None, history_vector_pack
         history_receipt = {'sha256':sha(history_vector_pack),'source_records':bundle['manifest']['records'],
                            'source_vectors':bundle['manifest']['vectors'],'images_required':False}
     result = plan(target, records, vectors, policy, product_mapping)
+    from ua_workflows import social_chat_meme_style as meme
+    if (content_review_policy or {}).get('version') == meme.CONTENT_VERSION:
+        from ua_workflows.social_chat_content_policy import policy_for
+        if content_review_policy != policy_for(meme.CONTENT_VERSION):
+            raise ValueError('Unsupported meme content review policy')
+        decisions = result['decisions']
+        candidates = {row['id']: row for row in records if row['id'] in decisions
+                      and decisions[row['id']]['status'] in ('intraday_removed', 'crossday_removed')}
+        observations = json.loads(Path(meme_cover_review).read_text()) if meme_cover_review is not None else None
+        check, outcomes = meme.cover_review(candidates, observations)
+        restored = []
+        for row_id, observation in outcomes.items():
+            if observation['status'] == 'no_match':
+                continue
+            row = candidates[row_id]
+            result['review_queue'].append(dict(row, group=group(row, product_mapping),
+                                              meme_cover_observation=observation))
+            decisions[row_id] = {'status': 'review_pending', 'previous_cover_decision': decisions[row_id],
+                                 'meme_cover_observation': observation}
+            restored.append(row_id)
+        result['review_queue'].sort(key=lambda row: (row['group'], -row['value'], row['id']))
+        result['counts'] = dict(Counter(decision['status'] for decision in decisions.values()))
+        result['meme_cover_review'] = {**check, 'restored_ids': sorted(restored),
+                                      'observations_sha256': sha(meme_cover_review) if meme_cover_review is not None else None}
+        result['meme_cover_review_queue'] = [
+            {'id': row_id, 'kind': row['kind'], 'app': row['app'], 'proxy': row['proxy'],
+             'sources': row['sources'], 'cover_decision': decisions[row_id].get('previous_cover_decision', decisions[row_id])}
+            for row_id, row in sorted(candidates.items())]
+    elif meme_cover_review is not None:
+        raise ValueError('Meme cover review is only valid for a newly pinned scope')
+    if content_safety_policy is not None:
+        result['content_safety_policy'] = content_safety_policy
     if orientation_decisions is not None:
         result['media_orientation_filter'] = {'policy': orientation_policy,
             'counts': dict(Counter(d['status'] for d in orientation_decisions.values())),
@@ -253,10 +290,15 @@ def prepare_queue(target, index, cache, output, policy=None, history_vector_pack
             evidence_action = 'extract_one_six_frame_set' if row['kind'] == '视频' else 'view_all_original_images'
         row['joint_review'] = {'status': 'pending', 'evidence_action': evidence_action,
                                'content': None, 'template': None, 'style': None}
+        if content_safety_policy is not None:
+            from ua_workflows.social_chat_content_policy import safety_checks_for
+            row['joint_review']['content_safety'] = {'status':'pending', 'policy_version':content_safety_policy['version'],
+                                                     'required_checks':list(safety_checks_for(content_safety_policy)),
+                                                     'source_hash_binding_required':True}
         for field in ('review', 'decision', 'review_reason', 'previous_top100'):
             row.pop(field, None)
     result['index_sha256'] = sha(index)
     result['model_fingerprint'] = next(iter(fingerprints), None)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(result, ensure_ascii=False, indent=2))
-    return {k: v for k, v in result.items() if k not in ('review_queue', 'decisions', 'policy')}
+    return {k: v for k, v in result.items() if k not in ('review_queue', 'decisions', 'policy', 'meme_cover_review_queue')}

@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import test_replica_pipeline as pipeline
 from test_replica_request_pool import API as PoolAPI
 from ua_workflows import replica_main_table as main
-from ua_workflows.replica_studio_api import FIXED_LOGO_OPTIONS, ReplicaError, digest
+from ua_workflows.replica_studio_api import FIXED_LOGO_OPTIONS, LOGO_USAGE_RISKS, ReplicaError, digest, logo_review_fields, save_private
 
 TYPES = {main.SOURCE:17, main.RESULT:17, main.TYPE:3, main.LANGUAGE:4, main.PORTRAIT:17,
          main.STATUS:3, main.PROGRESS:3, main.MESSAGE:1, main.EXECUTION:1, main.JOB:1}
@@ -26,7 +26,8 @@ def row(status='新建', action='替换logo'):
 
 
 class Feishu:
-    def __init__(self):
+    def __init__(self, table_id=main.TABLE):
+        self.table_id = table_id
         self.rows = {'recMain':row()}; self.calls=[]; self.lock=threading.RLock();self.tokens={};self.lose_write=False
         stream=Mock(); stream.iter_content.side_effect=lambda size:iter([b'src'])
         self.session=Mock()
@@ -34,11 +35,11 @@ class Feishu:
         self.session.get.return_value.__exit__=Mock(return_value=False)
 
     def listing(self, route):
-        assert route == f'bitable/v1/apps/{main.APP}/tables/{main.TABLE}/fields', route
+        assert route == f'bitable/v1/apps/{main.APP}/tables/{self.table_id}/fields', route
         self.calls.append(('GET',route,{})); return copy.deepcopy(SCHEMA)
 
     def call(self, method, route, **kwargs):
-        assert route.startswith(f'bitable/v1/apps/{main.APP}/tables/{main.TABLE}/'), route
+        assert route.startswith(f'bitable/v1/apps/{main.APP}/tables/{self.table_id}/'), route
         self.calls.append((method,route,copy.deepcopy(kwargs)))
         with self.lock:
             if route.endswith('/records/search') and method == 'POST':
@@ -49,7 +50,7 @@ class Feishu:
             if method == 'GET': return {'record':copy.deepcopy(self.rows[rid])}
             if method == 'PUT':
                 fields=kwargs['json']['fields']
-                assert set(fields) <= {main.STATUS,main.PROGRESS,main.MESSAGE,main.EXECUTION,main.JOB}
+                assert set(fields) <= {main.STATUS,main.PROGRESS,main.MESSAGE,main.EXECUTION,main.JOB,main.USAGE_RISK}
                 self.rows[rid]['fields'].update(copy.deepcopy(fields))
                 return {'record':copy.deepcopy(self.rows[rid])}
             if method == 'POST' and route.endswith('/batch_update'):
@@ -147,6 +148,24 @@ class MainReadTests(unittest.TestCase):
         refresh.assert_called_once()
         self.assertEqual(call.call_count, 2)
 
+    def test_search_refreshes_once_and_repeated_expiry_defers_the_read(self):
+        client = main.MainTableFeishu.__new__(main.MainTableFeishu)
+        route = f'bitable/v1/apps/{main.APP}/tables/{main.TABLE}/records/search'
+        query = {'params': {'page_token': 'cursor'}, 'json': {'field_names': [main.TYPE]}}
+        for code, after in [('99991663', {'items': [row()]}), ('99991668', {'items': [row()]}),
+                            ('99991663', ValueError('code=99991668'))]:
+            with self.subTest(code=code, after=after), patch.object(main.MainTableFeishu, '__init__', return_value=None) as refresh, \
+                 patch.object(main.ReplicaFeishu, 'call', side_effect=[ValueError('code=' + code), after]) as call:
+                if isinstance(after, Exception):
+                    with self.assertRaises(ReplicaError) as error:
+                        client.call('POST', route, **query)
+                    self.assertEqual(error.exception.code, 'read_failed')
+                else:
+                    self.assertEqual(client.call('POST', route, **query), after)
+                refresh.assert_called_once()
+                self.assertEqual(call.call_count, 2)
+                self.assertEqual(call.call_args_list[0], call.call_args_list[1])
+
 
 class MainFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -186,7 +205,74 @@ class MainFixture(unittest.IsolatedAsyncioTestCase):
     def start(self):self.task=asyncio.create_task(self.runner.run_async())
 
 
+class WeeklyListenerTests(MainFixture):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.settings['table_id'] = main.WEEKLY_TABLE
+        self.client = Feishu(main.WEEKLY_TABLE)
+        self.state = main.MainState(self.root / 'weekly', self.settings)
+        self.runner = main.MainRunner(self.state, self.settings, api_factory=lambda: API(self.backend),
+                                      feishu=self.client, poll_interval=.01)
+
+    async def test_pilot_reuses_verified_logo_and_keeps_other_rows_unclaimed(self):
+        other = row()
+        other['record_id'] = 'recOther'
+        self.client.rows['recOther'] = other
+        path = self.root / 'result.mp4'
+        path.write_bytes(b'result')
+        source = main.source_identity(self.client.rows['recMain']['fields'][main.SOURCE][0])
+        receipt = {'job_id': 'existing-job', 'output': {'path': str(path), 'name': path.name,
+            'size': 6, 'sha256': digest(path), 'full_decode_passed': True}}
+        save_private(self.state.root / 'admission-gate.json', {'table_id': main.WEEKLY_TABLE, 'mode': 'pilot',
+            'pilot': ['recMain'], 'hold': [], 'reuse': {'recMain': {'source': source, 'receipt': receipt}}})
+        self.start()
+        await self.until(lambda: 'recMain' in self.state.items and self.state.get('recMain')['stage'] == 'verified')
+        self.assertEqual(self.state.get('recMain')['job_id'], 'existing-job')
+        self.assertNotIn('recOther', self.state.items)
+        self.assertFalse(self.backend.logos)
+        self.assertEqual(self.client.rows['recMain']['fields'][main.RESULT][0]['file_token'], 'result-token')
+        with self.assertRaises(ValueError):
+            main.MainState(self.state.root, {**self.settings, 'table_id': main.TABLE})
+
+
 class MainTests(MainFixture):
+    def risk_schema(self):
+        field = {'field_name': main.USAGE_RISK, 'field_id': 'field-risk', 'type': 3,
+                 'property': {'options': [{'name': option} for option in LOGO_USAGE_RISKS]}}
+        self.settings['fields'][main.USAGE_RISK] = field['field_id']
+        return SCHEMA + [field]
+
+    def test_usage_risk_comes_from_platform_report_and_missing_is_not_clear(self):
+        clean = {'status': 'done', 'residual_frames': [], 'smudge_frames': []}
+        for report, flag, expected in [
+            (clean, False, '未发现风险'),
+            (None, False, '未评估'),
+            (clean, True, '待复查'),
+            ({**clean, 'review': ['品牌框与人物重叠，需人工查看']}, False, '待复查'),
+            ({**clean, 'smudge_frames': [7]}, False, '高风险'),
+            ({**clean, 'warnings': ['浮动水印全屏擦除没做完，可能有残留']}, False, '高风险'),
+        ]:
+            with self.subTest(expected=expected, report=report, flag=flag):
+                result = logo_review_fields({'logo_replace_view': {'flagged': flag, 'report': report}})
+                self.assertEqual(result['logo_usage_risk'], expected)
+
+    async def test_verified_historical_risk_is_filled_only_for_matching_attachment(self):
+        self.runner.validate_destination_fields(self.risk_schema())
+        self.runner._admit()
+        value = self.state.get('recMain')
+        value.update(stage='verified', job_id='old-job', feishu_token='delivered',
+                     visual_review_flagged=True, visual_review_message='平台建议人工查看：第 2 张截图仍能看到原品牌')
+        self.state.put('recMain', value)
+        row_fields = self.client.rows['recMain']['fields']
+        row_fields[main.RESULT] = [{'file_token': 'other'}]
+        self.runner._sync_progress()
+        self.assertNotIn(main.USAGE_RISK, row_fields)
+        row_fields[main.RESULT] = [{'file_token': 'delivered'}]
+        self.runner._sync_progress()
+        self.assertEqual(row_fields[main.USAGE_RISK], '高风险')
+        self.assertEqual(self.state.get('recMain')['stage'], 'verified')
+        self.assertEqual(self.backend.logos, [])
+
     async def test_new_logo_policy_submits_on_device_and_delivers_only_composed_result(self):
         self.settings['video_logo_policy'] = main.FIXED_LOGO_POLICY
         story = {'result_file': 'logo/result.mp4', 'sha256': 'a' * 64}
@@ -411,15 +497,18 @@ class MainTests(MainFixture):
 
     async def test_logo_full_roundtrip_same_row_no_pool_no_duplicates(self):
         self.client.rows['recMain']=row(None); original=copy.deepcopy(self.client.rows['recMain']['fields'])
+        schema = self.risk_schema()
+        self.client.listing = Mock(return_value=schema)
         self.backend.logo_review_report = {
             'residual_frames': [2, 5], 'smudge_frames': [7],
             'review': ['品牌字样边缘需复查'], 'warnings': ['建议核对片尾'],
             'trim': {'warnings': ['6.37 秒附近转场切点调整至 6.500 秒']},
         }
-        self.start();await self.until(lambda:self.client.rows['recMain']['fields'][main.STATUS]=='结果返回')
+        self.start();await self.until(lambda:self.client.rows['recMain']['fields'].get(main.USAGE_RISK)=='高风险')
         f=self.client.rows['recMain']['fields']
         self.assertEqual(f[main.RESULT][0]['file_token'],'result-token')
         self.assertEqual(f[main.PROGRESS], '已完成')
+        self.assertEqual(f[main.STATUS], '结果返回')
         self.assertEqual(f[main.MESSAGE], '平台建议人工查看：第 2、5 张截图仍能看到原品牌；第 7 张截图有糊块；'
                          '品牌字样边缘需复查；建议核对片尾；6.37 秒附近转场切点调整至 6.500 秒')
         self.assertTrue(self.state.get('recMain')['visual_review_flagged'])

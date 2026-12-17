@@ -1,0 +1,23 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Pinterest 图片采集</title><link rel="stylesheet" href="popup.css"></head><body>
+<header><span class="logo">P</span><div><h1>Pinterest 图片采集</h1><p>有图的页面 · 图片与来源一起保存</p></div><small>0.7.0 测试版</small></header>
+<button id="refresh" class="secondary wide">刷新插件状态</button>
+<button id="panel" class="secondary wide">在独立窗口中操作</button>
+<p id="pageState" role="status">正在读取当前页…</p>
+<section><h2>新建采集</h2><label>任务名称<input id="name" placeholder="例如：日韩男参考图"></label>
+<fieldset id="mode" class="scopes"><legend>采集范围</legend><label><input type="radio" name="scope" value="loaded">当前已加载</label><label><input type="radio" name="scope" value="selected">手动已选</label><label><input type="radio" name="scope" value="scroll" checked>自动连续采集</label></fieldset>
+<div class="row"><label><span id="maxLabel">目标达标图片</span><input id="max" type="number" min="1" max="10000" value="100"></label><label>最多滚动次数<input id="maxSteps" type="number" min="1" max="10000" value="100"></label></div>
+<label>最低点赞数（心形赞，0表示不限）<input id="minReactions" type="number" min="0" step="1" value="0"></label>
+<label id="checksField">最多检查图片<input id="maxChecks" type="number" min="1" max="100000" value="10000"></label>
+<p id="modeHint" class="hint"></p>
+<div class="row"><button id="pick" class="secondary">进入／退出点选</button><button id="clear" class="secondary">清空已选清单</button></div><p id="draftState" class="hint"></p>
+<button id="start" class="primary wide">采集并保存图片地址</button></section>
+<section><h2>下载任务</h2><select id="jobs" aria-label="切换下载任务"></select>
+<p id="jobState" role="status">暂无任务</p><progress id="progress" value="0" max="1"></progress><p id="counts" class="hint"></p>
+<div class="row"><button id="pause" class="secondary">暂停采集</button><button id="resume" class="secondary">继续采集</button></div>
+<button id="filterReactions" class="secondary wide">按已有赞数重新筛选</button>
+<p id="reactionCounts" class="hint"></p>
+<p class="hint">Pinterest 站内有图片的页面均可采集。设置最低点赞数后自动读取并筛选，无需打开详情。自动连续采集以达标且去重后的数量为目标；当前已加载和手动点选只处理该范围。采集就绪或暂停后，点击下载已有图片。</p>
+<button id="download" class="primary wide">下载已有图片 · 单 ZIP</button>
+<div class="row"><button id="retry" class="secondary">补下载失败项</button><button id="report" class="secondary">查看报告</button><button id="stop" class="danger">停止任务</button></div></section>
+<p id="error" role="alert"></p><footer>仅收集图片，不自动审核真人、性别或画风。首次下载需授权 i.pinimg.com。关闭弹窗可继续，退出 Chrome 会中断。</footer>
+<script type="module" src="popup.js"></script></body></html>

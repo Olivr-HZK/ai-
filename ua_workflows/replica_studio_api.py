@@ -659,6 +659,25 @@ class ReplicaAPI:
         return size == expected_bytes and sha.hexdigest() == expected_sha256
 
 
+LOGO_USAGE_RISKS = ('高风险', '待复查', '未发现风险', '未评估')
+
+
+def logo_usage_risk(value):
+    saved = value.get('logo_usage_risk')
+    if saved in LOGO_USAGE_RISKS:
+        return saved
+    if value.get('visual_review_flagged') is not True:
+        return '未评估'
+    note = value.get('visual_review_message') or ''
+    if re.search(
+        r'仍能看到原品牌|有糊块|水印.{0,45}(?:残留|未完成|没做完|失败)|'
+        r'watermark.{0,40}(?:residu|remain|fail|incomplete)',
+        note, re.IGNORECASE,
+    ):
+        return '高风险'
+    return '待复查'
+
+
 def logo_review_fields(job):
     view = job.get('logo_replace_view') or {}
     report = view.get('report') or {}
@@ -686,7 +705,12 @@ def logo_review_fields(job):
         message = '平台建议人工查看'
     else:
         message = job.get('message')
-    return {'visual_review_flagged': flagged, 'visual_review_message': message}
+    fields = {'visual_review_flagged': flagged, 'visual_review_message': message}
+    risk = logo_usage_risk(fields)
+    if (not flagged and view.get('flagged') is False and report.get('status') == 'done'
+            and report.get('residual_frames') == [] and report.get('smudge_frames') == []):
+        risk = '未发现风险'
+    return {**fields, 'logo_usage_risk': risk}
 
 
 def step_state(job, stage):
