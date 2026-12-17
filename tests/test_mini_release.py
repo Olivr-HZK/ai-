@@ -29,6 +29,9 @@ class Controller:
     def locks(self):
         return nullcontext()
 
+    def write_locks(self):
+        return nullcontext()
+
     def preflight(self):
         self.step('preflight')
 
@@ -195,3 +198,83 @@ def test_live_preflight_blocks_processing_and_stale_status(monkeypatch):
     clock.now.return_value.hour = 3
     with pytest.raises(RuntimeError, match='调度'):
         release.idle([release.SWAP])
+
+
+def test_weekly_change_is_only_routed_to_installed_role():
+    path = 'ua_workflows/afizzy_weekly.py'
+    base, new = {path: b'base'}, {path: b'next'}
+    assert release.project('watcher', {}, base, new, []) == {}
+    assert release.project('daily', {}, base, new, []) == {}
+    assert release.project('weekly', {path: b'prior'}, base, new, [path]) == {('weekly', path): b'next'}
+
+
+def test_watchers_with_unknowns_block_only_affected_release(monkeypatch):
+    clock = Mock()
+    clock.now.return_value.hour, clock.now.return_value.minute = 15, 0
+    clock.now.return_value.weekday.return_value = 3
+    monkeypatch.setattr(release, 'datetime', clock)
+    monkeypatch.setattr(release, 'processes', lambda: '')
+    status = dict(at=time.time(), active_groups=[], preparing=[], processes={}, ready=[])
+    progress = {'all_terminal': True, 'counts': {'upload_unknown': 1}}
+    monkeypatch.setattr(release, 'read', lambda path: progress if path.name == 'progress.json' else status)
+    release.idle([release.SWAP])
+    with pytest.raises(RuntimeError, match='未知回执'):
+        release.idle([release.SWAP, release.MAIN])
+
+
+def test_manual_pause_preserved(monkeypatch, tmp_path):
+    worker = tmp_path/'pause-requested'
+    worker.write_text('already paused')
+    monkeypatch.setattr(release, 'WORKERS', {release.MAIN: tmp_path})
+    monkeypatch.setattr(release, 'launch_state', lambda _: 'running')
+    monkeypatch.setattr(release, 'idle', lambda _: None)
+    root = str(release.ROOTS['daily'])
+    monkeypatch.setattr(release, 'read_plist', lambda label: {
+        'WorkingDirectory': root, 'Label': label, 'ProgramArguments': [root+'/start']})
+    controller = release.Mini([release.MAIN], 'a'*32)
+    with pytest.raises(RuntimeError, match='人工暂停'):
+        controller.preflight()
+    assert worker.read_text() == 'already paused'
+
+
+def test_invalid_agent_never_stopped(monkeypatch, tmp_path):
+    monkeypatch.setattr(release, 'PLISTS', tmp_path)
+    (tmp_path/(release.MAIN+'.plist')).write_text('["python","watcher"]')
+    with pytest.raises(RuntimeError, match='禁止停服'):
+        release.read_plist(release.MAIN)
+
+
+def test_commands_from_baseline_through_rollback(fixture, monkeypatch):
+    store, roots, a, b, old, new = fixture
+    (store/'current.json').unlink()
+    monkeypatch.setattr(release, 'ROOTS', roots)
+    monkeypatch.setattr(release, 'STORE', store)
+    tip = old['commit']
+    source = Mock()
+    source.package.side_effect = {old['commit']: a, new['commit']: b}.__getitem__
+    monkeypatch.setattr(release, 'head', lambda check_remote=False: tip)
+    monkeypatch.setattr(release, 'git', Mock())
+    monkeypatch.setattr(release, 'Mini', lambda labels, token: Controller(token))
+    monkeypatch.setattr(release, 'launch_state', lambda _: 'running')
+    monkeypatch.setattr(release, 'schedule_hashes', lambda: {})
+    monkeypatch.setattr(release, 'validate_candidate', Mock())
+    transaction = release.transaction
+    monkeypatch.setattr(release, 'transaction', lambda *args, **kw: transaction(
+        *args, **kw, schedules=lambda: {}, checkpoints=lambda _: {}))
+
+    def run(action):
+        return release.execute(action, source, store)['status']
+
+    assert run('deploy') == 'registered'
+    assert release.read(store/'current.json') == old
+    tip = new['commit']
+    assert run('check') == 'checked'
+    assert run('deploy') == 'deployed'
+    assert run('deploy') == 'unchanged'
+    assert release.read(store/'current.json') == new
+    release.verify(roots, b, a.keys() | b.keys())
+    assert run('rollback') == 'rolled_back'
+    assert release.read(store/'current.json') == old
+    release.verify(roots, a, a.keys() | b.keys())
+    with pytest.raises(RuntimeError, match='基线'):
+        run('rollback')

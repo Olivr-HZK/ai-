@@ -22,7 +22,9 @@ git status -sb
 .venv/bin/python -B scripts/ci_offline.py
 ```
 
-生产监听仍使用 `~/oliver/replica-listener` 和 `~/oliver/replica-weekly-listener`。开发目录不共享生产凭据、运行断点或任务数据。提交代码不会自动更新服务。旧的 11 月 3 日运行手册记录的是迁移前路径。
+提交后用 `git push origin main && ./scripts/mini-release deploy` 发布，回退用 `./scripts/mini-release rollback`。推送本身不触发上线。查看[发布范围、预检和故障恢复](docs/mini-release.md)。
+
+生产日流程与主监听沿用 `~/oliver/replica-listener`，周表监听沿用 `~/oliver/replica-weekly-listener`，周采集沿用 `~/oliver/afizzy-weekly-isolated-20261204.KPSnPOn1`。开发目录不共享生产凭据、断点或任务数据。
 
 本次两端的代码快照可用 `git for-each-ref refs/archive/ua-20261217/` 查看。用 `git show refs/archive/ua-20261217/mini` 查看原主监听改动。周监听、MacBook 主目录、周采集、换人 V2、音频实验和旧监听实验分别对应 `weekly`、`air`、`weekair`、`v2`、`select` 和 `listener`。这些本地引用由两台机器各自保存。
 

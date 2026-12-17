@@ -1,5 +1,10 @@
 # Agent 工作日志
 
+## 2026-12-17 [项目迁移] 周采集补齐与生产发布
+
+- 从 Mini 周采集工作目录补齐正式采集、原件封账、历史对照、CLIP 和附件独立核验代码。周表监听历史已接入 main。三套运行目录共 351 份受管文件按 Git 内容和可执行权限核对，原有差异由 `config/mini_release.json` 固定。
+- 以后从 Mini 的 `~/oliver/ua-dev` 执行 `./scripts/mini-release status`、`check`、`deploy`、`rollback` 或 `recover`。详见 [发布手册](docs/mini-release.md)。禁止整目录覆盖运行现场。首次登记零代码写入，不停服。涉及主表需先核验其磁盘启动配置及未知回执。
+
 ## 2026-12-17 [项目迁移] Mac mini 开发交接
 
 - 开发目录为 `/Users/ggbond/oliver/ua-dev`。两端直接使用 `main`，保留原提交历史，合入下载认证修复、两端日流程和换人改动、周采集与周表监听。交接前快照保存在 `refs/archive/ua-20261217/`，详见 README。

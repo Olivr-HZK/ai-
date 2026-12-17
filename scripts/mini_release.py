@@ -129,6 +129,8 @@ def project(role, original, base, current, promote):
     for n in sorted(names):
         value = current.get(n)
         if original.get(n) != base.get(n) and n not in promote:
+            if n not in original:
+                continue  # Not installed for this role at adoption (e.g. weekly-only code).
             require(value == base.get(n), f'{role}/{n} 现网版本不同，合并兼容性后将路径加入 promote')
             value = original.get(n)
         if value is not None:
@@ -234,6 +236,8 @@ def validate_candidate(source, package, work):
                 compile(data, n, 'exec')
             if n.endswith('.json'):
                 json.loads(data)
+            if n.endswith('.sh'):
+                subprocess.run(['/bin/zsh', '-n'], input=data, check=True, env=env)
             p = target/n
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(data)
@@ -254,10 +258,13 @@ def services(changes):
     for role, n in changes:
         if role == 'watcher':
             labels.add(WEEK)
+        if role == 'daily' and n.startswith('skills/') and n.endswith('.png'):
+            labels.update((MAIN, WEEK))
         if role == 'daily' and n.endswith(('.py', '.sh', '.json')):
             if n.startswith(('scripts/replica_pool_', 'ua_workflows/replica_pool_')):
                 labels.add(TRANSLATE)
-            elif not n.startswith(('ua_workflows/guangdada_', 'ua_workflows/afizzy_weekly')):
+            elif not n.startswith(('ua_workflows/guangdada_', 'ua_workflows/afizzy_weekly',
+                                   'ua_workflows/afizzy_daily', 'ua_workflows/afizzy_recommender')):
                 labels.update((MAIN, TRANSLATE))
                 if n.startswith(('config/', 'skills/')):
                     labels.add(WEEK)
@@ -300,7 +307,8 @@ def idle(labels):
                         for line in ps.splitlines()), '等待翻译池本轮自然结束')
     status = read(ROOTS['daily']/'data/replica-pool-run/scheduler/status.json')
     require(-5 <= time.time() - status['at'] < 90 and
-            all(not status[k] for k in ('active_groups', 'preparing', 'processes', 'ready')),
+            all(not status[k] for k in ('active_groups', 'preparing', 'processes', 'ready'))
+            and not any(status.get(k) for k in ('reserved', 'paused_launch', 'waiting_for_selective_swap')),
             '换人池在忙或心跳过期')
     for label in set(labels) & WORKERS.keys():
         runtime = WORKERS[label]
@@ -358,6 +366,14 @@ class Mini:
                     stack.enter_context(lock(path))
             yield
 
+    @contextmanager
+    def write_locks(self):
+        # A watcher may need a table lock to finish pausing. Release these before restart.
+        with ExitStack() as stack:
+            for path in sorted((ROOTS['daily']/'data/locks').glob('feishu-*.lock')):
+                stack.enter_context(lock(path))
+            yield
+
     def stop(self):
         for label in self.labels:
             if launch_state(label) == 'unloaded':
@@ -370,8 +386,13 @@ class Mini:
                 require(read(path).get('release') == self.token, '暂停标记归属变化')
                 wait_for(lambda: read(WORKERS[label]/'worker.json').get('finished_at'),
                          f'{label} 未正常退出', 180)
-            if label in (SWAP, TRANSLATE):
+                require(read(WORKERS[label]/'worker.json').get('phase') == 'paused',
+                        f'{label} 未确认正常暂停')
+            if label == SWAP:
                 idle(self.labels)
+            if label == TRANSLATE:
+                require(not any('replica_pool_run.py' in line and 'replica-pool-translate' in line
+                                for line in processes().splitlines()), '翻译池开始处理新任务')
             subprocess.run(['launchctl', 'bootout', DOMAIN+'/'+label], check=True, timeout=60)
             wait_for(lambda: launch_state(label) == 'unloaded', '服务未卸载 '+label)
         self.stopped()
@@ -416,6 +437,10 @@ class Mini:
                     worker = read(WORKERS[label]/'worker.json')
                     if worker.get('phase') != 'watching_main_table' or worker.get('finished_at'):
                         return False
+                    try:
+                        os.kill(int(worker['pid']), 0)
+                    except ProcessLookupError:
+                        return False
                 elif label == BRIDGE:
                     bridge = read(STATE/'data/deployment/bridge-supervisor.json')
                     if bridge['at'] < started or bridge['phase'] != 'authenticated':
@@ -431,7 +456,15 @@ class Mini:
 
 
 def read_plist(label):
-    return plistlib.loads((PLISTS/(label+'.plist')).read_bytes())
+    path = PLISTS/(label+'.plist')
+    try:
+        cfg = plistlib.loads(path.read_bytes())
+        require(isinstance(cfg, dict) and cfg.get('Label') == label and
+                isinstance(cfg.get('ProgramArguments'), list) and cfg['ProgramArguments'],
+                f'启动配置不完整，禁止停服 {path}')
+        return cfg
+    except (ValueError, OSError, plistlib.InvalidFileException) as exc:
+        raise RuntimeError(f'无法读取启动配置，禁止停服 {path}') from exc
 
 
 def backup(folder, roots, before, changes):
@@ -494,9 +527,10 @@ def transaction(store, roots, before, after, previous, target, controller, *, re
             # Never interrupt new business when compensating a failed health check.
             controller.stop()
         if stage in ('writing', 'restarting', 'reverting'):
-            controller.stopped()
-            phase('reverting')
-            install(roots, after, before, changes, job['modes'], recovering=True)
+            with controller.write_locks():
+                controller.stopped()
+                phase('reverting')
+                install(roots, after, before, changes, job['modes'], recovering=True)
         verify(roots, before, keys)
         phase('restoring')
         resume()
@@ -512,17 +546,18 @@ def transaction(store, roots, before, after, previous, target, controller, *, re
         phase('stopping')
         try:
             controller.stop()
-            controller.stopped()
-            frozen = checkpoints(controller.labels)
-            job['protected_count'] = len(frozen)
-            job['protected_hash'] = sha(json.dumps(frozen, sort_keys=True).encode())
-            verify(roots, before, keys)
-            phase('writing')
-            install(roots, before, after, changes, job['modes'])
-            verify(roots, after, keys)
-            controller.stopped()
-            require(schedules() == job['schedules'] and checkpoints(controller.labels) == frozen,
-                    '调度或回执在停机期间变化')
+            with controller.write_locks():
+                controller.stopped()
+                frozen = checkpoints(controller.labels)
+                job['protected_count'] = len(frozen)
+                job['protected_hash'] = sha(json.dumps(frozen, sort_keys=True).encode())
+                verify(roots, before, keys)
+                phase('writing')
+                install(roots, before, after, changes, job['modes'])
+                verify(roots, after, keys)
+                controller.stopped()
+                require(schedules() == job['schedules'] and checkpoints(controller.labels) == frozen,
+                        '调度或回执在停机期间变化')
             phase('restarting')
             resume()
             verify(roots, after, keys)
@@ -530,7 +565,10 @@ def transaction(store, roots, before, after, previous, target, controller, *, re
             save(current, target)
             finish('committed')
         except BaseException:
-            undo()
+            try:
+                undo()
+            except BaseException as error:
+                raise RuntimeError(f'未完成恢复，已保留 {pending}。核对现场后运行 recover。{error}') from error
             raise
 
 
@@ -579,9 +617,27 @@ def execute(action, source, work):
               'target': commit, 'managed_files': len(b), 'changes': ['/'.join(k) for k in changes],
               'affected_services': labels, 'previous': history[-1] if history else None}
     if action == 'status':
+        warnings = []
+        for label in (*WORKERS, SWAP, TRANSLATE, BRIDGE, GUARD):
+            try:
+                read_plist(label)
+            except RuntimeError as exc:
+                warnings.append(str(exc))
+        if warnings:
+            result['warnings'] = warnings
+        if changes:
+            try:
+                Mini(labels, '').preflight()
+            except (RuntimeError, OSError, ValueError, KeyError) as error:
+                result['blocked'] = str(error)
         return result
     if action == 'deploy' and old == target:
         return {**result, 'status': 'unchanged'}
+    if changes:
+        for role, name in changes:
+            require(path_for(ROOTS, (role, name)).parent.is_dir(),
+                    f'目标目录尚未准备 {role}/{name}')
+        Mini(labels, '').preflight()
     validate_candidate(source.export(commit), b, work)
     require(head(action == 'deploy') == tip, '验证时 main 发生变化')
     verify(ROOTS, a, keys)
@@ -619,6 +675,8 @@ def main():
         require((ROOTS['watcher']/name).resolve(strict=True) == ROOTS['daily']/name, '周监听共享路径变化')
     require((ROOTS['weekly']/'.env').resolve(strict=True) == STATE/'.env', '周采集环境路径变化')
     STORE.mkdir(exist_ok=True, mode=0o700)
+    require(STORE.stat().st_uid == os.getuid() and not STORE.stat().st_mode & 0o077,
+            '发布记录目录权限不安全')
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: sys.exit(1))
     with lock(STORE/'release.lock', create=True), tempfile.TemporaryDirectory(dir=STORE) as tmp:

@@ -2,6 +2,10 @@
 
 周任务仅领取快捷预设 `afizzy周采集工具`。按应用预设后实际显示的 30 天启动一次采集，保留展示估值排序并扫描到末页。日期控件保持预设应用后的状态。原包封账后按素材实际首次发现日期保留溯源，再对全批次统一做 CLIP 和模板去重。历史统一指向同一工作流中计划执行时间最近的上一次实际批次。最近一批不完整时，只引用已经独立读回的原件，历史无法确认的候选保留待核。首批的周内去重基线须明确授权。
 
+## 2026-12-17 生产目录
+
+正式周采集使用 Mini 的 `~/oliver/afizzy-weekly-isolated-20261204.KPSnPOn1`，周表复刻监听独立运行。入口模块 `ua_workflows.afizzy_weekly` 及 `acceptance/embed.py` 已纳入 [main 发布流程](mini-release.md)，支持 `embed` 与 `verify-attachments`。现场的 `data/afizzy_weekly/production.json`、模型和批次缓存由运行目录保管。下面的 12 月 4 日信息为历史记录。
+
 ## 2026-12-04 环境与预设核查
 
 - Mini 生产 checkout 位于 `/Users/ggbond/oliver/replica-listener`。隔离工作树复用了已核查的生产日流程规则，包括动态水印的 `usage-risk-label-v2` 和日报分组。
@@ -12,7 +16,7 @@
 
 ## 本地入口
 
-未启用的示例配置可执行只读检查。开发工作树可直接用项目 Python 解释器调用模块，生产采用 `scripts/afizzy-weekly`。
+未启用的示例配置可执行只读检查。开发工作树可直接用项目 Python 解释器调用模块，仓库封装入口为 `scripts/afizzy-weekly`。
 
 ```sh
 scripts/afizzy-weekly doctor
