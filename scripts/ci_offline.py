@@ -10,7 +10,7 @@ GUARD_INSTALLED = False
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = (
     'test_persistent_storage',
-    'test_ci_contracts', 'test_replica_deploy', 'test_guangdada_preset_range', 'test_afizzy_daily',
+    'test_ci_contracts', 'test_replica_deploy', 'test_mini_release', 'test_guangdada_preset_range', 'test_afizzy_daily',
     'test_afizzy_recommender', 'test_afizzy_attachment', 'test_afizzy_daily_report',
     'test_material_replica', 'test_replica_cli', 'test_replica_assembly', 'test_replica_ad_workflow', 'test_replica_auth_bridge', 'test_replica_pipeline',
     'test_replica_logo_workflow',

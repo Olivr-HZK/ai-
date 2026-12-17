@@ -1,0 +1,633 @@
+"""Versioned, file-scoped Mac mini releases. No imports from the running application."""
+import argparse
+from contextlib import ExitStack, contextmanager
+from datetime import datetime
+import fcntl
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+from zoneinfo import ZoneInfo
+
+REPO = Path(__file__).resolve().parents[1]
+HOME = Path('/Users/ggbond/oliver')
+ROOTS = {'daily': HOME/'replica-listener', 'watcher': HOME/'replica-weekly-listener',
+         'weekly': HOME/'afizzy-weekly-isolated-20261204.KPSnPOn1'}
+STORE = HOME/'ua-releases'
+STATE = HOME/'afizzy-state'
+CONFIG = 'config/mini_release.json'
+ORIGIN = 'https://github.com/Olivr-HZK/ai-.git'
+SWAP, TRANSLATE, MAIN, WEEK, BRIDGE, GUARD = (
+    'com.oliver.replica-' + s for s in
+    ('swap-pool', 'translate-pool', 'watcher', 'weekly-watcher', 'bridge', 'pool-guard'))
+WORKERS = {MAIN: STATE/'data/replica-main-table-worker', WEEK: STATE/'data/replica-weekly-table-worker'}
+DOMAIN = f'gui/{os.getuid()}'
+PLISTS = Path.home()/'Library/LaunchAgents'
+
+
+def require(ok, msg):
+    if not ok:
+        raise RuntimeError(msg)
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def atomic(path, data, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def save(path, obj):
+    atomic(path, (json.dumps(obj, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode())
+
+
+@contextmanager
+def lock(path, create=False):
+    with path.open('a' if create else 'rb') as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f'任务或发布正在执行，未获得锁 {path}') from None
+        yield
+
+
+def git(*args):
+    return subprocess.check_output(['git', '-C', str(REPO), *args], timeout=90,
+                                   env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'}).decode().strip()
+
+
+def revision(value):
+    require(isinstance(value, str) and re.fullmatch('[a-f0-9]{40}', value), '需要完整提交 SHA')
+    return value
+
+
+def head(check_remote=False):
+    require(git('branch', '--show-current') == 'main' and not git('status', '--porcelain'),
+            '须在干净的 ua-dev/main 上运行')
+    tip = revision(git('rev-parse', 'HEAD'))
+    if check_remote:
+        require(git('remote', 'get-url', 'origin') == ORIGIN, 'GitHub 地址变化')
+        require(git('ls-remote', '--exit-code', 'origin', 'refs/heads/main').split()[0] == tip,
+                '当前 main 与 GitHub 不一致，请先同步')
+    return tip
+
+
+def managed(role, name):
+    # Do not walk the production tree. Only explicitly scoped paths can be written.
+    if not re.fullmatch(r'[A-Za-z0-9_./-]+', name) or any(
+            x.startswith('.') or not x for x in name.split('/')):
+        return False
+    if name.startswith('ua_workflows/'):
+        return name.endswith('.py') and not name.startswith(('ua_workflows/arrow2/', 'ua_workflows/video_enhancer/'))
+    if role == 'watcher':
+        return name == 'scripts/replica_supervisor.py'
+    if role == 'weekly' and name == 'acceptance/embed.py':
+        return True
+    if name == 'apps/guangdada-direct/browser-readers.js':
+        return True
+    if name.startswith('config/'):
+        return bool(re.fullmatch(r'config/(afizzy_report_products|social_chat_[a-z_]+|replica_main_table|replica_request_pool)\.json', name))
+    if role != 'daily':
+        return False
+    return (name.startswith('skills/social-chat-browser-daily/') and name.endswith(('.md', '.json', '.png'))
+            or name in ('docs/afizzy-daily-entry.md', 'docs/afizzy-material-workflow.md',
+                        'scripts/afizzy-python', 'scripts/guangdada-direct', 'scripts/material-replica',
+                        'scripts/material_replica.py', 'scripts/replica-studio')
+            or bool(re.fullmatch(r'scripts/replica_(pool_[a-z_]+|supervisor|cli)\.(py|sh)', name)))
+
+
+def project(role, original, base, current, promote):
+    """Freeze differences present at adoption. Explicitly promote a divergent path once."""
+    names = {n for n in set(base) | set(original) | set(current) if managed(role, n)}
+    require(set(promote) <= names, f'{role} 配置中包含非发布路径')
+    result = {}
+    for n in sorted(names):
+        value = current.get(n)
+        if original.get(n) != base.get(n) and n not in promote:
+            require(value == base.get(n), f'{role}/{n} 现网版本不同，合并兼容性后将路径加入 promote')
+            value = original.get(n)
+        if value is not None:
+            result[role, n] = value
+    return result
+
+
+class Sources:
+    def __init__(self, temp):
+        self.temp, self.roots = Path(temp), {}
+
+    def export(self, commit):
+        revision(commit)
+        if commit not in self.roots:
+            dest = self.temp/commit
+            dest.mkdir()
+            stream = subprocess.check_output(['git', '-C', str(REPO), 'archive', commit], timeout=120)
+            with tarfile.open(fileobj=io.BytesIO(stream)) as archive:
+                for m in archive:
+                    require((m.isfile() or m.isdir()) and not m.name.startswith('/') and
+                            '..' not in Path(m.name).parts, '归档中含不安全路径')
+                    archive.extract(m, dest, filter='data')
+            self.roots[commit] = dest
+        return self.roots[commit]
+
+    def package(self, commit):
+        cfg = read(self.export(commit)/CONFIG)
+        require(set(cfg['profiles']) == set(ROOTS), '必须覆盖三个运行目录')
+
+        def tree(ref):
+            git('merge-base', '--is-ancestor', revision(ref), commit)
+            root = self.export(ref)
+            return {str(p.relative_to(root)): (p.read_bytes(), bool(p.stat().st_mode & 0o111))
+                    for p in root.rglob('*') if p.is_file() and any(
+                        managed(role, str(p.relative_to(root))) for role in ROOTS)}
+        base, current = tree(cfg['base']), tree(commit)
+        package = {}
+        for role, settings in cfg['profiles'].items():
+            package.update(project(role, tree(settings['source']), base, current, settings['promote']))
+        return package
+
+
+def manifest(package):
+    return {f'{role}/{n}': [sha(data), executable] for (role, n), (data, executable) in sorted(package.items())}
+
+
+def path_for(roots, key):
+    role, name = key
+    require(role in ROOTS and managed(role, name), '发布范围外的路径')
+    p = roots[role]/name
+    require(p.resolve() == p and not p.is_symlink(), f'拒绝经符号链接写入 {p}')
+    return p
+
+
+def observed(p):
+    if not p.exists():
+        return None
+    require(p.is_file() and p.stat().st_nlink == 1, f'不是独立普通文件 {p}')
+    return p.read_bytes(), bool(p.stat().st_mode & 0o111)
+
+
+def verify(roots, expected, keys):
+    drift = [str(path_for(roots, k)) for k in sorted(keys) if observed(path_for(roots, k)) != expected.get(k)]
+    require(not drift, f'现网文件偏离已登记版本 {drift[:12]}')
+
+
+def delta(a, b):
+    return sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+
+
+def install(roots, before, after, changes, modes, *, recovering=False):
+    for key in changes:
+        p = path_for(roots, key)
+        old, new = before.get(key), after.get(key)
+        actual = observed(p)
+        if recovering and actual == new:
+            continue
+        require(actual == old, f'禁止覆盖并发改动 {p}')
+        if new is None:
+            p.unlink()
+        else:
+            data, executable = new
+            mode = modes.get('/'.join(key), 0o600)
+            if bool(mode & 0o111) != executable:
+                mode = (mode & ~0o111) | (0o100 if executable else 0)
+            atomic(p, data, mode)
+        require(observed(p) == new, f'写入校验失败 {p}')
+
+
+def validate_candidate(source, package, work):
+    # Test the full commit, then the imports of each actual runtime projection.
+    env = {'PATH': os.environ['PATH'], 'HOME': str(work), 'PYTHON_DOTENV_DISABLED': '1',
+           'TMPDIR': str(work), 'PYTHONDONTWRITEBYTECODE': '1'}
+    python = STATE/'.venv/bin/python'
+    subprocess.run([python, '-B', 'scripts/ci_offline.py'], cwd=source, check=True,
+                   env=env, timeout=900, stdout=sys.stderr)
+    for role in ROOTS:
+        target = work/role
+        for (r, n), (data, _) in package.items():
+            if r != role and not (role == 'watcher' and r == 'daily' and n.startswith(('config/', 'skills/'))):
+                continue
+            if n.endswith('.py'):
+                compile(data, n, 'exec')
+            if n.endswith('.json'):
+                json.loads(data)
+            p = target/n
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+        imports = {'daily': 'ua_workflows.afizzy_daily, ua_workflows.replica_main_table, scripts.replica_pool_run, scripts.replica_pool_guard',
+                   'watcher': 'ua_workflows.replica_main_table, scripts.replica_supervisor',
+                   'weekly': 'ua_workflows.afizzy_weekly, ua_workflows.afizzy_weekly_review, ua_workflows.afizzy_weekly_delivery'}[role]
+        code = """import sys
+def guard(event, args):
+    if event.startswith(('socket.connect','socket.getaddrinfo','socket.sendto','subprocess.Popen','os.system','os.posix_spawn','os.exec')):
+        raise RuntimeError('offline imports only')
+sys.addaudithook(guard)
+import """ + imports
+        subprocess.run([python, '-B', '-c', code], cwd=target, check=True, timeout=60, env=env)
+
+
+def services(changes):
+    labels = {SWAP} if changes else set()
+    for role, n in changes:
+        if role == 'watcher':
+            labels.add(WEEK)
+        if role == 'daily' and n.endswith(('.py', '.sh', '.json')):
+            if n.startswith(('scripts/replica_pool_', 'ua_workflows/replica_pool_')):
+                labels.add(TRANSLATE)
+            elif not n.startswith(('ua_workflows/guangdada_', 'ua_workflows/afizzy_weekly')):
+                labels.update((MAIN, TRANSLATE))
+                if n.startswith(('config/', 'skills/')):
+                    labels.add(WEEK)
+            if n.startswith(('scripts/replica_supervisor', 'ua_workflows/replica_auth_bridge',
+                             'ua_workflows/replica_studio_api', 'ua_workflows/shared/')):
+                labels.update((BRIDGE, WEEK))
+    return [s for s in (SWAP, TRANSLATE, WEEK, MAIN, BRIDGE) if s in labels]
+
+
+def launch_state(label):
+    r = subprocess.run(['launchctl', 'print', DOMAIN+'/'+label], timeout=15, capture_output=True, text=True)
+    if r.returncode == 113 and 'Could not find service' in r.stderr:
+        return 'unloaded'
+    match = re.search(r'^\s*state = (.+)$', r.stdout, re.M)
+    require(r.returncode == 0 and match, f'无法确认服务 {label}')
+    return match[1]
+
+
+def wait_for(predicate, message, timeout=60):
+    end = time.monotonic() + timeout
+    while not predicate():
+        require(time.monotonic() < end, message)
+        time.sleep(1)
+
+
+def processes():
+    return subprocess.check_output(['/bin/ps', '-axo', 'pid=,command='], text=True, timeout=15)
+
+
+def idle(labels):
+    now = datetime.now(ZoneInfo('Asia/Shanghai'))
+    require(not (150 <= now.hour*60 + now.minute < (510 if now.weekday() == 0 else 390)),
+            '临近日采集或周采集调度，请稍后发布')
+    ps = processes()
+    require(not any(name in ps for name in ('--worker-record ', 'ua_workflows.afizzy_weekly ',
+            'ua_workflows.guangdada_direct ', 'ua_workflows.afizzy_daily ', 'acceptance/embed.py ')),
+            '检测到工作进程，保留当前执行')
+    if TRANSLATE in labels:
+        require(not any('replica_pool_run.py' in line and 'replica-pool-translate' in line
+                        for line in ps.splitlines()), '等待翻译池本轮自然结束')
+    status = read(ROOTS['daily']/'data/replica-pool-run/scheduler/status.json')
+    require(-5 <= time.time() - status['at'] < 90 and
+            all(not status[k] for k in ('active_groups', 'preparing', 'processes', 'ready')),
+            '换人池在忙或心跳过期')
+    for label in set(labels) & WORKERS.keys():
+        runtime = WORKERS[label]
+        progress = read(runtime/'progress.json')
+        require(progress.get('all_terminal') is True and not progress.get('reconciliation_pending'),
+                f'{label} 有在途任务或正在对账')
+        require(not any(n and stage.endswith('_unknown') for stage, n in progress['counts'].items()),
+                f'{label} 有未知回执，保留原任务，不重放')
+
+
+def schedule_hashes():
+    paths = [PLISTS/(s+'.plist') for s in (*WORKERS, SWAP, TRANSLATE, BRIDGE, GUARD)]
+    paths += [Path.home()/'.codex/automations'/name/'automation.toml'
+              for name in ('automation-3', '5-30', 'afizzy-4', 'replica')]
+    return {str(p): sha(p.read_bytes()) for p in paths}
+
+
+def checkpoint_hashes(labels):
+    data = ROOTS['daily']/'data'
+    folders = [data/'replica-pool-run']
+    if TRANSLATE in labels:
+        folders.append(data/'replica-pool-translate')
+    folders.extend(WORKERS[k] for k in WORKERS if k in labels)
+    return {str(p): sha(p.read_bytes()) for folder in folders for p in folder.rglob('*.json') if p.is_file()}
+
+
+class Mini:
+    def __init__(self, labels, token):
+        self.labels, self.token = labels, token
+
+    def marker(self, label):
+        return WORKERS[label]/'pause-requested'
+
+    def preflight(self):
+        idle(self.labels)
+        for label in self.labels:
+            require(launch_state(label) == 'running', f'服务未运行，保留原状态 {label}')
+            plist = read_plist(label)
+            root = ROOTS['watcher' if label == WEEK else 'daily']
+            require(plist['Label'] == label and plist['WorkingDirectory'] == str(root)
+                    and any(a.startswith(str(root)+'/') for a in plist['ProgramArguments']),
+                    f'服务目录变更 {label}')
+            if label in WORKERS:
+                require(not self.marker(label).exists(), '已有人工暂停，禁止接管')
+        require(launch_state(GUARD) != 'unloaded', '守护未加载')
+
+    @contextmanager
+    def locks(self):
+        with ExitStack() as stack:
+            stack.enter_context(lock(ROOTS['daily']/'data/replica-pool-guard/guard.lock'))
+            stack.enter_context(lock(ROOTS['weekly']/'data/afizzy_weekly/workflow.lock'))
+            daily = STATE/'data/afizzy_daily'
+            for path in sorted(daily.glob('20??-??-??/runtime/*.lock')):
+                if path.name in ('task-owner.lock', 'dispatch.lock'):
+                    stack.enter_context(lock(path))
+            yield
+
+    def stop(self):
+        for label in self.labels:
+            if launch_state(label) == 'unloaded':
+                continue
+            if label in WORKERS:
+                path = self.marker(label)
+                if not path.exists():
+                    with path.open('x') as f:
+                        json.dump({'release': self.token, 'requested_at': time.time()}, f)
+                require(read(path).get('release') == self.token, '暂停标记归属变化')
+                wait_for(lambda: read(WORKERS[label]/'worker.json').get('finished_at'),
+                         f'{label} 未正常退出', 180)
+            if label in (SWAP, TRANSLATE):
+                idle(self.labels)
+            subprocess.run(['launchctl', 'bootout', DOMAIN+'/'+label], check=True, timeout=60)
+            wait_for(lambda: launch_state(label) == 'unloaded', '服务未卸载 '+label)
+        self.stopped()
+
+    def stopped(self):
+        require(all(launch_state(s) == 'unloaded' for s in self.labels), '服务在发布时被重新加载')
+        ps = processes()
+        require(not any('replica_pool_run.py' in line and 'replica-pool-run' in line
+                        or 'replica_pool_watch.py' in line for line in ps.splitlines()), '仍有换人进程')
+        if TRANSLATE in self.labels:
+            require(not any('replica_pool_run.py' in line and 'replica-pool-translate' in line
+                            for line in ps.splitlines()), '仍有翻译进程')
+        for label, folder in WORKERS.items():
+            if label in self.labels:
+                with lock(folder/'watcher.lock'):
+                    require(read(folder/'worker.json').get('finished_at'), '监听未正常退出')
+        if BRIDGE in self.labels:
+            require('ua_workflows.replica_auth_bridge' not in ps, '认证桥尚未退出')
+
+    def restore(self):
+        errors = []
+        for label in reversed(self.labels):
+            try:
+                if label in WORKERS:
+                    p = self.marker(label)
+                    if p.exists():
+                        require(read(p).get('release') == self.token, '不清除其他任务的暂停标记')
+                        p.unlink()
+                if launch_state(label) == 'unloaded':
+                    subprocess.run(['launchctl', 'bootstrap', DOMAIN, str(PLISTS/(label+'.plist'))],
+                                   check=True, timeout=60)
+            except Exception as exc:
+                errors.append(f'{label}: {exc}')
+        require(not errors, str(errors))
+
+    def healthy(self, started):
+        def check():
+            if not all(launch_state(label) == 'running' for label in self.labels):
+                return False
+            for label in self.labels:
+                if label in WORKERS:
+                    worker = read(WORKERS[label]/'worker.json')
+                    if worker.get('phase') != 'watching_main_table' or worker.get('finished_at'):
+                        return False
+                elif label == BRIDGE:
+                    bridge = read(STATE/'data/deployment/bridge-supervisor.json')
+                    if bridge['at'] < started or bridge['phase'] != 'authenticated':
+                        return False
+                elif label == SWAP:
+                    if read(ROOTS['daily']/'data/replica-pool-run/scheduler/status.json')['at'] < started:
+                        return False
+                elif label == TRANSLATE:
+                    if read(ROOTS['daily']/'data/replica-pool-translate/guard-heartbeat.json')['at'] < started:
+                        return False
+            return True
+        wait_for(check, '服务恢复后心跳未通过', 150)
+
+
+def read_plist(label):
+    return plistlib.loads((PLISTS/(label+'.plist')).read_bytes())
+
+
+def backup(folder, roots, before, changes):
+    modes = {}
+    for k in changes:
+        if k in before:
+            source = path_for(roots, k)
+            name = '/'.join(k)
+            modes[name] = source.stat().st_mode & 0o777
+            dest = folder/'before'/name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            atomic(dest, source.read_bytes())
+            require(dest.read_bytes() == before[k][0], '备份校验失败 '+name)
+    return modes
+
+
+def transaction(store, roots, before, after, previous, target, controller, *, recover=False,
+                schedules=schedule_hashes, checkpoints=checkpoint_hashes):
+    changes = delta(before, after)
+    keys = before.keys() | after.keys()
+    pending = store/'pending.json'
+    current = store/'current.json'
+    job = read(pending) if recover else None
+    if not recover:
+        require(not pending.exists(), '上次发布尚未完成，请先 recover')
+        verify(roots, before, keys)
+    folder = store/controller.token
+    if not changes:
+        require(not recover, '没有可恢复的变更')
+        save(current, target)
+        return
+    if not recover:
+        folder.mkdir()
+        job = {'id': controller.token, 'previous': previous, 'target': target,
+               'paths': changes, 'phase': 'prepared', 'schedules': schedules(),
+               'modes': backup(folder, roots, before, changes)}
+        save(folder/'intent.json', job)
+
+    def phase(value):
+        job['phase'] = value
+        save(pending, job)
+        save(folder/'receipt.json', job)
+
+    def finish(value):
+        phase(value)
+        pending.unlink()
+
+    def resume():
+        started = time.time()
+        controller.restore()
+        controller.healthy(started)
+
+    def undo():
+        stage = job['phase']
+        if stage in ('committed', 'reverted'):
+            verify(roots, after if stage == 'committed' else before, keys)
+            pending.unlink()
+            return
+        if stage == 'restarting':
+            # Never interrupt new business when compensating a failed health check.
+            controller.stop()
+        if stage in ('writing', 'restarting', 'reverting'):
+            controller.stopped()
+            phase('reverting')
+            install(roots, after, before, changes, job['modes'], recovering=True)
+        verify(roots, before, keys)
+        phase('restoring')
+        resume()
+        save(current, previous)
+        finish('reverted')
+
+    with controller.locks():
+        if recover:
+            undo()
+            return
+        controller.preflight()
+        verify(roots, before, keys)
+        phase('stopping')
+        try:
+            controller.stop()
+            controller.stopped()
+            frozen = checkpoints(controller.labels)
+            job['protected_count'] = len(frozen)
+            job['protected_hash'] = sha(json.dumps(frozen, sort_keys=True).encode())
+            verify(roots, before, keys)
+            phase('writing')
+            install(roots, before, after, changes, job['modes'])
+            verify(roots, after, keys)
+            controller.stopped()
+            require(schedules() == job['schedules'] and checkpoints(controller.labels) == frozen,
+                    '调度或回执在停机期间变化')
+            phase('restarting')
+            resume()
+            verify(roots, after, keys)
+            require(schedules() == job['schedules'], '调度发生变化')
+            save(current, target)
+            finish('committed')
+        except BaseException:
+            undo()
+            raise
+
+
+def build_state(commit, package, history):
+    return {'commit': commit, 'files': manifest(package), 'history': history}
+
+
+def previous_state(source, record):
+    package = source.package(revision(record['commit']))
+    require(manifest(package) == record['files'], '已登记文件清单与 Git 历史不一致')
+    return package
+
+
+def execute(action, source, work):
+    pending = STORE/'pending.json'
+    current = STORE/'current.json'
+    if action == 'recover':
+        job = read(pending)
+        require(re.fullmatch('[0-9a-f]{32}', job['id']), '无效事务编号')
+        old, new = job['previous'], job['target']
+        a, b = previous_state(source, old), previous_state(source, new)
+        labels = services(delta(a, b))
+        transaction(STORE, ROOTS, a, b, old, new, Mini(labels, job['id']), recover=True)
+        return {'status': 'recovered', 'commit': read(current)['commit']}
+    require(not pending.exists(), '上次发布没有结束，请先执行 recover')
+    tip = head(action == 'deploy')
+    old = read(current) if current.exists() else None
+    if action == 'rollback':
+        require(old and old['history'], '当前是首次登记的基线，没有更早的受管版本')
+        commit, history = old['history'][-1], old['history'][:-1]
+    else:
+        commit = tip
+        history = old['history'] if old else []
+    if old and action == 'deploy':
+        git('merge-base', '--is-ancestor', old['commit'], tip)
+    b = source.package(commit)
+    a = previous_state(source, old) if old else b
+    changes = delta(a, b)
+    keys = a.keys() | b.keys()
+    verify(ROOTS, a, keys)
+    if action == 'deploy' and old and changes:
+        history = history + [old['commit']]
+    target = build_state(commit, b, history)
+    labels = services(changes)
+    result = {'status': 'verified' if old else 'baseline_matches', 'current': old and old['commit'],
+              'target': commit, 'managed_files': len(b), 'changes': ['/'.join(k) for k in changes],
+              'affected_services': labels, 'previous': history[-1] if history else None}
+    if action == 'status':
+        return result
+    if action == 'deploy' and old == target:
+        return {**result, 'status': 'unchanged'}
+    validate_candidate(source.export(commit), b, work)
+    require(head(action == 'deploy') == tip, '验证时 main 发生变化')
+    verify(ROOTS, a, keys)
+    if action == 'check':
+        if changes:
+            Mini(labels, '').preflight()
+        return {**result, 'status': 'checked'}
+    token = uuid.uuid4().hex
+    if not changes:
+        # Register an exact match outside all running directories, without stopping services.
+        before = schedule_hashes()
+        states = {label: launch_state(label) for label in (*WORKERS, SWAP, TRANSLATE, BRIDGE)}
+        require(set(states.values()) == {'running'}, '生产监听未全部运行')
+        require(before == schedule_hashes(), '调度发生变化')
+        save(STORE/(token+'.json'), {'commit': commit, 'source_files': len(b),
+                                     'services': states, 'schedules': before, 'writes': 0})
+    transaction(STORE, ROOTS, a, b, old, target, Mini(labels, token))
+    return {**result, 'status': 'registered' if not changes else 'rolled_back' if action == 'rollback'
+            else 'deployed', 'id': token, 'current': commit}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('status', 'check', 'deploy', 'rollback', 'recover'))
+    args = parser.parse_args()
+    os.umask(0o077)
+    require(socket.gethostname() == 'GGdeMac-mini.local' and REPO == HOME/'ua-dev' and
+            Path(sys.prefix) == REPO/'.venv', '请使用 Mini 的 ~/oliver/ua-dev/scripts/mini-release')
+    for p in (*ROOTS.values(), STATE, STORE):
+        require(p.resolve() == p and (p == STORE or p.is_dir()), f'部署位置不符 {p}')
+    for r in ('daily', 'watcher'):
+        for name in ('.env', '.venv', 'data/deployment', 'data/replica-cli', 'data/replica-main-table-worker'):
+            require((ROOTS[r]/name).resolve(strict=True) == STATE/name, f'持久数据路径变化 {r}/{name}')
+    for name in ('config', 'skills'):
+        require((ROOTS['watcher']/name).resolve(strict=True) == ROOTS['daily']/name, '周监听共享路径变化')
+    require((ROOTS['weekly']/'.env').resolve(strict=True) == STATE/'.env', '周采集环境路径变化')
+    STORE.mkdir(exist_ok=True, mode=0o700)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: sys.exit(1))
+    with lock(STORE/'release.lock', create=True), tempfile.TemporaryDirectory(dir=STORE) as tmp:
+        print(json.dumps(execute(args.action, Sources(tmp), Path(tmp)), ensure_ascii=False, indent=2))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
+        print(f'发布检查未通过 {e}', file=sys.stderr)
+        sys.exit(1)

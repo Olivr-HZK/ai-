@@ -1,0 +1,26 @@
+{
+  "base": "4e09c40dc331c7e86072d91667aa248c1a8282ac",
+  "profiles": {
+    "daily": {
+      "source": "4e0e8b9028bbfb15e6a31f6fba6d608a312a0d5b",
+      "promote": []
+    },
+    "watcher": {
+      "source": "e2c8abc04ebfe9d92bbc5962ddfd5807925d7a8e",
+      "promote": []
+    },
+    "weekly": {
+      "source": "bb926c0bae48b9535a5b6eb6263b9bcbe918ade5",
+      "promote": [
+        "acceptance/embed.py",
+        "ua_workflows/afizzy_weekly.py",
+        "ua_workflows/afizzy_weekly_review.py",
+        "ua_workflows/afizzy_weekly_delivery.py",
+        "ua_workflows/afizzy_attachment.py",
+        "ua_workflows/guangdada_direct.py",
+        "ua_workflows/guangdada_headless_ui.py",
+        "ua_workflows/xhs_daily.py"
+      ]
+    }
+  }
+}
