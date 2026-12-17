@@ -11,8 +11,9 @@ from urllib.parse import urlencode, urlsplit
 import zipfile
 
 from . import social_chat_browser_daily as daily
-from .afizzy_table_context import digest
-from .afizzy_weekly import BASELINE, PRESET_WINDOW, TZ, batch_dates, batch_path, collector_paths, publish, read_batch
+from .afizzy_attachment import ORIGINAL_ATTACHMENT_LIMIT
+from .afizzy_table_context import TableContext, digest
+from .afizzy_weekly import BASELINE, PRESET_WINDOW, TZ, batch_dates, batch_path, collector_paths, publish, read_batch, verified_predecessor_copy
 from .guangdada_direct import confirmed_relaunch, sha, write
 from .guangdada_headless_ui import verified_sort
 from .social_chat_content_policy import require_safe_admission, validate_review
@@ -88,6 +89,7 @@ def collected_day(root, target, scope):
            and (proof.get('preset_dates') == {'range_option':'30','custom_dates':['','']} if use_preset
                 else proof.get('date_start') == proof.get('date_end') == target)
            and bool(state.get('use_preset_dates')) == use_preset
+           and bool(state.get('filter_order_invariant')) == bool(scope.get('preset_filter_order_invariant'))
            and proof.get('filter_sha256') == scope['preset_filter_sha256']
            and state.get('sort_mode', 'newest') == mode and proof.get('sort_mode', 'newest') == mode
            and verified_sort({'newestFirst': proof.get('newestFirst'), 'sortState': proof.get('sort_state')}, mode)
@@ -117,8 +119,21 @@ def collected_day(root, target, scope):
                    '存在没有失败证据的未下载媒体')
     rows = [row for row in matches if row['state'] == 'complete']
     archive = state.get('archive')
-    if rows:
-        verify(state['phase'] == 'complete' and archive, '存在原件的采集日缺原包')
+    manifest = state.get('original_files_manifest')
+    if rows and scope.get('retain_originals_only') is True:
+        verify(state['phase'] == 'complete' and manifest and not archive, '缺独立原件封账清单')
+        manifest_path = local_path(out, manifest['path'])
+        verify(sha(manifest_path) == manifest['sha256'], '原件封账清单变化')
+        members = [{key: item[key] for key in ('filename', 'bytes', 'sha256')}
+                   for row in rows for item in originals(row)]
+        verify(daily.load(manifest_path) == {'files': members}
+               and len({item['filename'] for item in members}) == len(members), '原件清单与采集记录不同')
+        stored = path.parent / 'weekly_tool_files'
+        for item in members:
+            source = local_path(stored, stored / item['filename'])
+            verify(source.stat().st_size == item['bytes'] and sha(source) == item['sha256'], '封账原件大小或哈希不同')
+    elif rows:
+        verify(state['phase'] == 'complete' and archive and not manifest, '存在原件的采集日缺原包')
         archive_path = local_path(out, archive['path'])
         package = inspect_package(archive_path)
         verify(package['sha256'] == archive['sha256'] and package['size'] == archive['bytes']
@@ -142,6 +157,8 @@ def collected_day(root, target, scope):
     result = {'state_sha256': sha(path), 'summary_sha256': sha(receipt), 'report_sha256': sha(report),
               'screen_sha256': sha(screen), 'archive_sha256': archive['sha256'] if archive else None,
               'new': len({row['adId'] for row in matches}), 'verified_empty': not matches}
+    if manifest:
+        result['original_files_manifest_sha256'] = manifest['sha256']
     if use_preset:
         seen = {}
         for row in matches:
@@ -296,9 +313,13 @@ def history(root, ledger):
         return [], 'baseline'
     folder = batch_path(root, prior['batch_id'])
     rows, verified_days = [], prior['verified_days']
+    copied_ids = None
     try:
         previous = read_batch(folder)
         verify(previous['scope_sha256'] == prior['scope_sha256'], '上次实际批次 scope 变化')
+        if prior.get('table_copy_sha256'):
+            target = TableContext.weekly(ledger['scope']['feishu'])
+            copied_ids = verified_predecessor_copy(folder, previous, target, prior['table_copy_sha256'])
     except (OSError, ValueError, KeyError):
         return [], 'unverified'
     coverage = set()
@@ -323,7 +344,10 @@ def history(root, ledger):
                    and proof['scope_sha256'] == prior['scope_sha256']
                    and {(x['id'], x['record_id']) for x in proof['files']}
                    == {(x['id'], x['record_id']) for x in evidence['items']}, '上次历史和独立读回集合不同')
-            rows.extend(evidence['items'])
+            if copied_ids is not None:
+                rows.extend({**row, 'record_id': copied_ids[row['id']]} for row in evidence['items'])
+            else:
+                rows.extend(evidence['items'])
             coverage.add(target)
         except (OSError, ValueError, KeyError):
             continue
@@ -332,7 +356,7 @@ def history(root, ledger):
 
 
 def clip_queue(records, previous, coverage, cache, scope):
-    current, vectors, fingerprints, outcomes = [], {}, {}, {}
+    current, vectors, fingerprints, outcomes, hold_reasons = [], {}, {}, {}, {}
     for row in records:
         rid = row['id']
         if row['relaunch'] is True:
@@ -341,10 +365,15 @@ def clip_queue(records, previous, coverage, cache, scope):
         source_checks = [inspect_media(src['path'], src['sha256']) for src in row['sources']]
         if any(check['status'] not in ('eligible', 'landscape') for check in source_checks):
             outcomes[rid] = 'content_held'
+            hold_reasons[rid] = '原件尺寸或显示方向未核实'
             continue
-        sources = [src for src, check in zip(row['sources'], source_checks) if check['status'] == 'eligible']
-        if not sources:
+        sources = row['sources']
+        if any(check['status'] == 'landscape' for check in source_checks):
             outcomes[rid] = 'landscape_excluded'
+            continue
+        if scope.get('window_policy') == PRESET_WINDOW and any(Path(src['path']).stat().st_size > ORIGINAL_ATTACHMENT_LIMIT for src in sources):
+            outcomes[rid] = 'content_held'
+            hold_reasons[rid] = '原件超过当前独立下载核验上限，待按原字节交付'
             continue
         proxy = row['proxy']
         if row['kind'] == '图片' and proxy and proxy['sha256'] not in {src['sha256'] for src in sources}:
@@ -354,6 +383,7 @@ def clip_queue(records, previous, coverage, cache, scope):
         number = row['value']
         if not isinstance(number, (float, int)) or isinstance(number, bool) or not math.isfinite(number) or number < 0:
             outcomes[rid] = 'content_held'
+            hold_reasons[rid] = '展示估值未核实'
             continue
         blob = daily.load(cache / (proxy['sha256'] + '.json'))
         vector = blob['vector']
@@ -369,23 +399,28 @@ def clip_queue(records, previous, coverage, cache, scope):
     approved_model = scope.get('clip_model_fingerprint')
     verify(len(models) <= 1 and (not approved_model or models <= {approved_model}),
            '周封面须使用批准的同一 CLIP 模型指纹')
-    verified_history = []
+    verified_history, historical_ids = [], {}
     for row in previous if current else []:
         if row['model_fingerprint'] not in models:
             coverage = 'partial'
             continue
         vector = row['vector']
         verify(len(vector) == 512 and any(vector) and all(math.isfinite(v) for v in vector), '历史 CLIP 向量无效')
-        vectors[row['id']] = vector
-        verified_history.append({**row, 'group': group(row, scope['policy']['cover_identity'])})
+        historical_id = 'history:' + row['id']
+        historical_ids[historical_id] = row['id']
+        vectors[historical_id] = vector
+        verified_history.append({**row, 'id': historical_id, 'group': group(row, scope['policy']['cover_identity'])})
     decisions, queue = cluster_covers(current, verified_history, vectors, scope['policy']['clip']['threshold'])
     for rid, decision in decisions.items():
+        if 'historical_match' in decision:
+            decision['historical_match'] = historical_ids[decision['historical_match']]
         if decision['status'] != 'review_pending':
             outcomes[rid] = {'intraday_removed': 'clip_intraday_removed',
                              'crossday_removed': 'clip_crossday_removed'}[decision['status']]
     queue = [{**row, 'model_fingerprint': fingerprints[row['id']], 'vector': vectors[row['id']]}
              for row in queue]
-    return {'decisions': decisions, 'outcomes': outcomes, 'queue': queue, 'coverage': coverage}
+    return {'decisions': decisions, 'outcomes': outcomes, 'queue': queue, 'coverage': coverage,
+            'hold_reasons': hold_reasons}
 
 
 def prepare(root, folder, ledger, cache):
@@ -482,6 +517,7 @@ def finalize(folder, ledger):
     for row in covers['history_templates']:
         history_groups[template_key(row, scope)].add(row['id'])
     kept, outcomes = [], dict(covers['outcomes'])
+    hold_reasons = dict(covers.get('hold_reasons', {}))
     visual_scope = {**scope, 'scope_sha256': ledger['scope_sha256']}
 
     def verify_observation(row):
@@ -493,9 +529,12 @@ def finalize(folder, ledger):
         review = reviews[rid]
         if review['decision'] != 'keep':
             outcomes[rid] = 'content_excluded' if review['decision'] == 'exclude' else 'content_held'
+            if review['decision'] != 'exclude':
+                hold_reasons[rid] = review['reason']
             continue
         if review['language_tags'] == ['待确认']:
             outcomes[rid] = 'content_held'
+            hold_reasons[rid] = review['language_reason']
             continue
         template = review['template']
         reference = history_groups[template_key(row, scope)]
@@ -509,6 +548,7 @@ def finalize(folder, ledger):
         elif (covers['coverage'] not in ('complete', 'baseline') or set(compared) != reference
               or template.get('uncertain') is not False or not template.get('key')):
             outcomes[rid] = 'previous_template_pending'
+            hold_reasons[rid] = template['evidence']
         else:
             kept.append({**row, 'estimate_number': row['value'], 'template_key': template['key']})
     chosen, removed = representatives(kept, scope=policy_scope(scope))
@@ -518,7 +558,9 @@ def finalize(folder, ledger):
     verify(sha(folder / 'weekly-media-index.json') == covers['index_sha256'], '原始周索引变化')
     index_rows = daily.load(folder / 'weekly-media-index.json')
     creative_rows = [{**{k: row[k] for k in ('id', 'day', 'ad_id', 'app', 'os', 'kind')},
-                      'status': outcomes[row['id']]} for row in index_rows] + covers['early_outcomes']
+                      'status': outcomes[row['id']],
+                      **({'pending_reason': hold_reasons[row['id']]} if row['id'] in hold_reasons else {})}
+                     for row in index_rows] + covers['early_outcomes']
     result = {'scope_sha256': ledger['scope_sha256'], 'history_coverage': covers['coverage'],
               'generated_at': datetime.now(TZ).isoformat(), 'previous': scope['previous'],
               'counts': dict(Counter(row['status'] for row in creative_rows)),

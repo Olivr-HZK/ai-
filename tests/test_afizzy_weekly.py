@@ -76,7 +76,8 @@ def collector_fixture(root, scope, target, rows):
                        'prepared_proof': {'preset': WEEKLY_PRESET['preset'], 'category': WEEKLY_PRESET['category'],
                                           'date_start': target, 'date_end': target, 'newestFirst': True,
                                           'filter_sha256': scope['preset_filter_sha256'], 'verified_empty': not records}})
-    write(output / 'summary.json', {'date': target, 'scope': ['weekly_tool'], 'full_day_complete': True})
+    write(output / 'summary.json', {'date': target, 'scope': ['weekly_tool'], 'full_day_complete': True,
+                                    'collection_complete': True, 'complete': True})
     return records
 
 
@@ -516,3 +517,134 @@ def test_use_preset_range_accepts_all_observed_material_dates(tmp_path):
     write(new_checkpoint, state)
     with pytest.raises(ValueError, match='逐卡广告身份不一致'):
         review.collected_day(tmp_path, label, scope)
+
+
+def test_same_weekly_table_with_dynamic_schema_config_reuses_history(screened):
+    root, _, ledger, _, _, cfg = screened
+    following_cfg = deepcopy(cfg)
+    following_cfg['feishu']['select_option_baseline'] = {'广告主': ['optAccepted']}
+    following = weekly.plan(root, '2026-12-21', following_cfg)
+    assert following['previous']['batch_id'] == ledger['scope']['batch_id']
+    following_cfg['feishu']['schema_sha256'] = '2' * 64
+    with pytest.raises(ValueError, match='不同的周表身份'):
+        weekly.plan(root, '2026-12-21', following_cfg)
+
+
+def test_download_verification_rejects_corruption_and_resumes_without_replay(screened):
+    _, folder, ledger, table, remote, _ = screened
+    delivery.sync(folder, ledger, table, client_factory=remote.connect, upload=remote.upload)
+    original = Path(daily.load(folder / 'weekly-result.json')['items'][0]['sources'][0]['path']).read_bytes()
+
+    def bad(client, scope, field, record_id, attachment, path):
+        assert len(original) == attachment['size']
+        path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+
+    with pytest.raises(ValueError, match='SHA-256'):
+        delivery.verify_remote_attachments(folder, ledger, table, client_factory=remote.connect, fetch=bad)
+    assert not (folder / 'weekly-attachment-download-readback.json').exists()
+    downloads = []
+
+    def good(client, scope, field, record_id, attachment, path):
+        downloads.append(record_id)
+        path.write_bytes(original)
+
+    for _ in range(2):
+        result = delivery.verify_remote_attachments(folder, ledger, table, client_factory=remote.connect, fetch=good)
+        assert result['verified_records'] == result['verified_attachments'] == 1
+    assert len(downloads) == 1 and remote.posts == [table.route + '/records']
+
+
+def test_content_hold_prevents_report_send(screened):
+    _, folder, ledger, table, remote, cfg = screened
+    path = folder / 'weekly-result.json'
+    selection = daily.load(path)
+    selection['counts']['content_held'] = 1
+    write(path, selection)
+    ledger['selection_sha256'] = sha(path)
+    with pytest.raises(ValueError, match='内容.*待核'):
+        delivery.report(folder, ledger, table, cfg, client_factory=remote.connect)
+    assert not remote.posts and not (folder / 'report').exists()
+
+
+
+def test_complete_preset_with_media_failures_can_enter_review(tmp_path, monkeypatch):
+    cfg = {**settings(), 'window_policy': weekly.PRESET_WINDOW, 'sort_mode': 'estimate-full'}
+    ledger = weekly.open_batch(tmp_path, cfg, SCHEDULE)
+    folder = weekly.batch_path(tmp_path, ledger['scope']['batch_id'])
+    profile = tmp_path / 'browser'
+    (profile / 'profile').mkdir(parents=True)
+    _, output = weekly.collector_paths(tmp_path, SCHEDULE, use_preset_dates=True)
+    receipt = {'unavailable': 2, 'counts_by_date': {'2026-12-02': 3}}
+    monkeypatch.setattr(review, 'collected_day', lambda root, day, scope: receipt)
+    calls = []
+
+    def collect(command, **kwargs):
+        calls.append(command)
+        write(output / 'summary.json', {'collection_complete': True, 'full_day_complete': False})
+        return SimpleNamespace(returncode=2)
+
+    for _ in range(2):
+        result = weekly.collect_week(tmp_path, folder, ledger, collector=collect, profile_root=profile)
+        assert result['phase'] == 'WEEKLY_REVIEW_PENDING' and result['preset_collection'] == receipt
+    assert len(calls) == 1 and '--weekly-use-preset-dates' in calls[0]
+
+
+
+def test_explicit_first_baseline_ignores_existing_preset_history(tmp_path):
+    cfg = {**settings(), 'window_policy': weekly.PRESET_WINDOW, 'sort_mode': 'estimate-full'}
+    prior = weekly.open_batch(tmp_path, cfg, '2026-11-30')
+    prior['actual_started'] = True
+    weekly.publish(weekly.batch_path(tmp_path, prior['scope']['batch_id']), prior)
+    cfg.update(first_execution_date=SCHEDULE, approved_baseline_batch=SCHEDULE + '_' + SCHEDULE)
+    assert weekly.plan(tmp_path, SCHEDULE, cfg)['previous'] == {'status': weekly.BASELINE}
+    assert weekly.plan(tmp_path, '2026-12-14', cfg)['previous']['batch_id'] == prior['scope']['batch_id']
+
+
+def test_retain_sealed_originals_without_copying_zip(tmp_path, monkeypatch):
+    from ua_workflows import guangdada_direct as collector
+    media = tmp_path / 'original'
+    media.write_bytes(b'original-bytes')
+    row = {'adId': 'asset', 'url': 'https://fixture.invalid/original', 'state': 'complete',
+           'pageNumber': 1, 'cardIndex': 1, 'kind': 'image',
+           'filename': media.name, 'bytes': media.stat().st_size, 'sha256': sha(media)}
+    state = {'date': SCHEDULE, 'preset': WEEKLY_PRESET, 'phase': 'downloading', 'rows': [row]}
+    monkeypatch.setattr(collector, 'download_creative', lambda entry, root: entry)
+    output = tmp_path / 'raw'
+    collector.transfer(state, tmp_path / 'collector.json', tmp_path, output, retain_originals_only=True)
+    receipt = daily.load(output / 'verified-originals.json')
+    assert state['phase'] == 'complete' and not list(output.glob('*.zip'))
+    assert receipt == {'files': [{k: row[k] for k in ('filename', 'bytes', 'sha256')}]}
+    assert state['original_files_manifest']['sha256'] == sha(output / 'verified-originals.json')
+
+
+
+def test_new_table_can_use_only_hash_verified_predecessor_copy(screened):
+    root, folder, ledger, table, remote, cfg = screened
+    synced = delivery.sync(folder, ledger, table, client_factory=remote.connect, upload=remote.upload)
+    actual = [row for day in synced['days'] for row in daily.load(
+        folder / 'days' / day['date'] / 'independent-readback.json')['files']]
+    old, = actual
+    attached, = old['attachments']
+    updated = {**cfg, 'feishu': {**cfg['feishu'], 'table_id': 'tblReplacementWeekly'}}
+    with pytest.raises(ValueError, match='不同的周表身份'):
+        weekly.plan(root, '2026-12-21', updated)
+    path = folder / 'official-table-copy' / 'final-verification.json'
+    proof = {'status': 'passed', 'base': table.app_token, 'source_table': table.table_id,
+             'scope_sha256': ledger['scope_sha256'], 'table_id': updated['feishu']['table_id'],
+             'verified_records': 1, 'verified_attachments': 1,
+             'verified_files': [{'key': old['key'], 'record_id': 'recCopied', 'name': attached['name'],
+                                 'bytes': attached['size'], 'sha256': attached['local_source_sha256']}]}
+    write(path, proof)
+    checked = {'batch_id': ledger['scope']['batch_id'], 'scope_sha256': ledger['scope_sha256'],
+               'target_table_id': updated['feishu']['table_id'], 'receipt_sha256': sha(path)}
+    updated['verified_predecessor_copy'] = checked
+    planned = weekly.plan(root, '2026-12-21', updated)
+    assert planned['previous']['table_copy_sha256'] == sha(path)
+    found, status = review.history(root, {'scope': planned})
+    assert status == 'complete' and [(x['id'], x['record_id']) for x in found] == [(old['id'], 'recCopied')]
+    proof['verified_files'][0]['bytes'] += 1
+    write(path, proof)
+    assert review.history(root, {'scope': planned}) == ([], 'unverified')
+    checked['receipt_sha256'] = sha(path)
+    with pytest.raises(ValueError, match='原附件不一致'):
+        weekly.plan(root, '2026-12-21', updated)

@@ -1,17 +1,20 @@
 """Weekly-only original delivery, independent readback, and channel journals."""
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 import hashlib
 import json
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
+from threading import local
 from urllib.parse import parse_qs, urlsplit
 
 from . import afizzy_daily_report as daily_report
 from . import afizzy_wecom_report as wecom_report
 from . import social_chat_browser_daily as daily
 from . import social_chat_mixed_delivery as mixed
-from .afizzy_attachment import upload_for_ingestion, verify_ingestion_attachment
+from .afizzy_attachment import ORIGINAL_ATTACHMENT_LIMIT, upload_for_ingestion, verify_ingestion_attachment
 from .afizzy_table_context import digest
 from .afizzy_weekly import BASELINE, PRESET_WINDOW, batch_dates, publish
 from .afizzy_weekly_review import policy_scope, verify
@@ -20,6 +23,7 @@ from .shared.config import project_env_values
 from .social_chat_content_policy import USAGE_RISK_FIELD, require_safe_admission, resolve_usage_risk_field
 from .social_chat_media_names import media_filename
 from .social_chat_media_orientation import GENERIC_IMAGES, require_non_landscape
+from .social_chat_template_fallback import download
 
 CHANNEL_ENVS = {'feishu': 'AFIZZY_WEEKLY_FEISHU_CHAT_ID', 'wecom': 'AFIZZY_WEEKLY_WECOM_WEBHOOK'}
 IMAGE_EXTENSION = {'JPEG': '.jpg', 'PNG': '.png', 'WEBP': '.webp', 'GIF': '.gif', 'AVIF': '.avif',
@@ -64,11 +68,14 @@ def sync(folder, ledger, table, *, client_factory=daily.Feishu, upload=upload_fo
     styles = policy_scope(scope)
     per_day = {day: [] for day in batch_dates(ledger)}
     source_suffixes = {}
+    raw_only = scope.get('window_policy') == PRESET_WINDOW
     for card in result['items']:
         sources = card['sources']
         require_safe_admission(styles['content_safety_policy'], card['review'], [src['sha256'] for src in sources])
         for src in sources:
             geometry = require_non_landscape(src['path'], src['sha256'])
+            if raw_only:
+                verify(0 < Path(src['path']).stat().st_size <= ORIGINAL_ATTACHMENT_LIMIT, '原附件超过独立下载核验上限')
             suffix = Path(src['path']).suffix.lower()
             if suffix in GENERIC_IMAGES:
                 suffix = IMAGE_EXTENSION.get(geometry.get('image_format'))
@@ -101,6 +108,8 @@ def sync(folder, ledger, table, *, client_factory=daily.Feishu, upload=upload_fo
             desired = mixed.fields(selection, card)
             # The review fixes one primary language, whose label can contain a slash.
             desired['文案语言'] = card['language']
+            if scope.get('batch_scoped_record_keys'):
+                desired['唯一键'] += '|' + scope['batch_id']
             key = desired['唯一键']
             directory = day / 'delivery' / digest(key)
             intent_file = directory / 'record-intent.json'
@@ -118,8 +127,10 @@ def sync(folder, ledger, table, *, client_factory=daily.Feishu, upload=upload_fo
                     verify(daily.load(receipt_path).get('target_sha256') == target_hash, '附件回执未绑定当前周表')
                 receipt = upload(client, config, source['path'], source_sha256=source['sha256'], name=name,
                                  unique_key=key, receipt_path=receipt_path, variants_dir=directory / 'variants',
-                                 review=card['review'])
+                                 review=card['review'], **({'original_only': True} if raw_only else {}))
                 verify(receipt['target_sha256'] == target_hash, '附件上传目标不匹配')
+                if raw_only:
+                    verify(receipt['attachment']['sha256'] == source['sha256'], '周表只交付逐字节一致的原附件')
                 upload_receipts.append(receipt)
             desired[attachment_field] = [{'file_token': receipt['file_token']} for receipt in upload_receipts]
             intent = {'scope_sha256': ledger['scope_sha256'], 'route': table.route,
@@ -236,9 +247,74 @@ def load_delivery(folder, ledger):
     return delivery
 
 
+def verify_remote_attachments(folder, ledger, table, *, client_factory=daily.Feishu, fetch=download):
+    synced = load_delivery(folder, ledger)
+    verify(synced['route'] == table.route, '附件核验与原入表路由不同')
+    binding = {'scope_sha256': ledger['scope_sha256'], 'route': table.route,
+               'delivery_sha256': ledger['delivery_sha256']}
+    directory = folder / 'attachment-download-readback'
+    rows = [row for item in synced['days'] for row in
+            daily.load(folder / 'days' / item['date'] / 'independent-readback.json')['files']]
+    verify(len(rows) == synced['verified_records'], '附件核验记录覆盖不完整')
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    worker = local()
+
+    def verify_record(row):
+        record_id = row['record_id']
+        verify(re.fullmatch(r'rec[A-Za-z0-9]+', record_id), '附件读回记录标识无效')
+        attachments = row['attachments']
+        verify(attachments and all(item['attachment_sha256'] == item['local_source_sha256']
+                                   for item in attachments), '须下载校验实际上传的原附件')
+        receipt = {**binding, 'record_id': record_id, 'attachments': attachments}
+        saved = directory / (record_id + '.json')
+        if saved.is_file():
+            verify(daily.load(saved) == receipt, '已有原附件下载回执变化')
+        else:
+            if not hasattr(worker, 'client'):
+                worker.client = client_factory()
+                schema = worker.client.listing(table.route + '/fields')
+                worker.field = table.validate_schema(schema, {mixed.DEFAULT_ATTACHMENT_FIELD: 17})[mixed.DEFAULT_ATTACHMENT_FIELD]
+            client, field = worker.client, worker.field
+            current = search_key(client, table, row['key'])
+            verify(len(current) == 1 and current[0]['record_id'] == record_id, '原附件记录独立读回失败')
+            actual = current[0]['fields'].get(field['field_name'], [])
+            fields = ('file_token', 'name', 'size')
+            verify([tuple(item[k] for k in fields) for item in actual] ==
+                   [tuple(item[k] for k in fields) for item in attachments], '原附件读回标识、名称或大小有变化')
+            with TemporaryDirectory(dir=directory) as temp:
+                for index, item in enumerate(attachments):
+                    target = Path(temp) / str(index)
+                    fetch(client, ledger['scope'], field, record_id, item, target)
+                    verify(target.stat().st_size == item['size'] and sha(target) == item['local_source_sha256'],
+                           '飞书重新下载的附件大小或 SHA-256 与原件不同')
+                    target.unlink()
+            write(saved, receipt)
+        return record_id, sha(saved), len(attachments)
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        verified = list(executor.map(verify_record, rows))
+    result = {**binding, 'status': 'passed', 'verified_records': len(rows),
+              'verified_attachments': sum(count for _, _, count in verified),
+              'receipt_sha256_by_record': {record: digest_value for record, digest_value, _ in verified}}
+    path = folder / 'weekly-attachment-download-readback.json'
+    if path.exists():
+        verify(daily.load(path) == result, '逐附件下载总回执变化')
+    else:
+        write(path, result)
+    return result
+
+
+def report_endpoints(settings, values):
+    key = settings.get('feishu_report_env_key', CHANNEL_ENVS['feishu'])
+    verify(key in (CHANNEL_ENVS['feishu'], 'AFIZZY_ALERT_FEISHU_CHAT_ID'), '周报私密配置项不合法')
+    return {CHANNEL_ENVS['feishu']: values.get(key, ''),
+            CHANNEL_ENVS['wecom']: values.get(CHANNEL_ENVS['wecom'], '')}
+
+
 def report_payload(folder, ledger, table):
     result = bound_selection(folder, ledger, table)
     verify(not result['counts'].get('previous_template_pending'), '上一次周批次历史有待核素材，正式周报告暂缓')
+    verify(not result['counts'].get('content_held'), '仍有内容、语言或原件待核，正式周报告暂缓')
     delivery = load_delivery(folder, ledger)
     verified_ids = [row['id'] for item in delivery['days']
                     for row in daily.load(folder / 'days' / item['date'] / 'independent-readback.json')['files']]
@@ -328,6 +404,8 @@ def send_channel(folder, channel, endpoint, payload, approved, *, client_factory
 
 def report(folder, ledger, table, settings, *, client_factory=daily.Feishu, post=None, values=None):
     payload = report_payload(folder, ledger, table)
+    if ledger['scope'].get('window_policy') == PRESET_WINDOW:
+        verify_remote_attachments(folder, ledger, table, client_factory=client_factory)
     file = folder / 'report/payload.json'
     if file.exists():
         verify(daily.load(file) == payload, '周报告 payload 已冻结')
@@ -337,7 +415,7 @@ def report(folder, ledger, table, settings, *, client_factory=daily.Feishu, post
     approved = ledger['scope'].get('report_destination_sha256', {})
     verify(channels and settings.get('report_destination_sha256') == approved, '周报告没有冻结的授权渠道及目的地')
     if values is None:
-        values = project_env_values()
+        values = report_endpoints(settings, project_env_values())
     if post is None:
         import requests
         post = requests.post

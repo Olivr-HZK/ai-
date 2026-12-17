@@ -18,6 +18,7 @@ from .social_chat_media_orientation import require_non_landscape
 from .social_chat_mixed_delivery import AttachmentUploadError, upload_media
 
 UPLOAD_LIMIT = 20_000_000
+ORIGINAL_ATTACHMENT_LIMIT = 512 * 1024 * 1024
 TARGET_BYTES = 18_000_000
 
 
@@ -102,7 +103,7 @@ def _compress_image(source, output, before):
         raise ValueError('Compressed image did not preserve orientation')
 
 
-def prepare_attachment(source, *, source_sha256, name, variants_dir, original_media=None):
+def prepare_attachment(source, *, source_sha256, name, variants_dir, original_media=None, original_only=False):
     """Return the local path, name and proof to bind to the upload intent.
 
     Pass already verified original geometry when the caller has a hash-bound
@@ -116,7 +117,9 @@ def prepare_attachment(source, *, source_sha256, name, variants_dir, original_me
     original = {'sha256': source_sha256, 'bytes': source.stat().st_size, 'name': name}
     if not original['bytes']:
         raise ValueError('Attachment source is empty')
-    if original['bytes'] <= UPLOAD_LIMIT:
+    if original_only and original['bytes'] > ORIGINAL_ATTACHMENT_LIMIT:
+        raise ValueError('原附件超过当前独立下载核验上限')
+    if original_only or original['bytes'] <= UPLOAD_LIMIT:
         return {'variant': 'original', 'source': original,
                 'attachment': {**original, 'path': str(source)}}
 
@@ -157,7 +160,7 @@ def prepare_attachment(source, *, source_sha256, name, variants_dir, original_me
 
 
 def upload_for_ingestion(client, config, source, *, source_sha256, name, unique_key,
-                         receipt_path, variants_dir, original_media=None, review=None):
+                         receipt_path, variants_dir, original_media=None, review=None, original_only=False):
     """Submit a fresh upload once, or reuse an independently bound saved token."""
     source = Path(source)
     from .social_chat_content_policy import require_safe_admission
@@ -184,20 +187,28 @@ def upload_for_ingestion(client, config, source, *, source_sha256, name, unique_
             if receipt['target_sha256'] != target_hash or receipt.get('source') != original:
                 raise ValueError('Saved attachment target or source identity mismatch')
             actual = receipt['attachment']
+            if original_only and actual['sha256'] != source_sha256:
+                raise ValueError('已有附件不是原件，保留原回执核对')
             uploaded = Path(actual['path'])
             if uploaded.stat().st_size != actual['bytes'] or sha(uploaded) != actual['sha256']:
                 raise ValueError('Saved upload file does not match its receipt')
             return receipt
 
         prepared = prepare_attachment(source, source_sha256=source_sha256, name=name,
-                                      variants_dir=variants_dir, original_media=original_media)
+                                      variants_dir=variants_dir, original_media=original_media, original_only=original_only)
         if prepared['source'] != original:
             raise ValueError('Original changed before creating upload intent')
         receipt = {**prepared, 'unique_key': unique_key, 'target_sha256': target_hash, 'status': 'upload_intent'}
         write(receipt_path, receipt)
         actual = prepared['attachment']
         try:
-            response = upload_media(client, config, Path(actual['path']), actual['name'], max_bytes=UPLOAD_LIMIT)
+            if original_only and actual['bytes'] > UPLOAD_LIMIT:
+                from .xhs_daily import upload_attachment
+                token = upload_attachment(client, config, Path(actual['path']), actual['name'],
+                                          checkpoint=receipt_path.with_suffix('.blocks.json'))
+                response = {'file_token': token, 'transfer': 'original_media_upload'}
+            else:
+                response = upload_media(client, config, Path(actual['path']), actual['name'], max_bytes=UPLOAD_LIMIT)
         except AttachmentUploadError as error:
             write(receipt_path, {**receipt, 'status': 'upload_unknown', 'response': error.response})
             raise

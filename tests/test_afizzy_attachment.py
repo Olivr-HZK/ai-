@@ -130,3 +130,29 @@ def test_existing_original_receipt_reused(tmp_path):
     assert receipt['variant'] == 'original' and receipt['file_token'] == 'old-token'
     assert json.loads(options['receipt_path'].read_text()) == legacy
     client.session.post.assert_not_called()
+
+
+
+def test_weekly_large_original_reuses_chunked_uploader_without_transcoding(tmp_path, monkeypatch):
+    from ua_workflows import xhs_daily
+    source = tmp_path / 'source.png'
+    Image.new('RGB', (24, 40)).save(source)
+    options = upload_options(source, tmp_path)
+    client, config = feishu_client(502, b'unexpected request')
+    monkeypatch.setattr(attachment, 'UPLOAD_LIMIT', 1)
+    transfers = []
+
+    def upload_original(api, target, path, name, *, checkpoint):
+        assert api is client and target == config and path == source and name == source.name
+        assert checkpoint == options['receipt_path'].with_suffix('.blocks.json')
+        assert json.loads(options['receipt_path'].read_text())['status'] == 'upload_intent'
+        transfers.append(path.read_bytes())
+        return 'mock-large-original-token'
+
+    monkeypatch.setattr(xhs_daily, 'upload_attachment', upload_original)
+    for _ in range(2):
+        receipt = attachment.upload_for_ingestion(client, config, source, **options, original_only=True)
+        assert receipt['variant'] == 'original' and receipt['file_token'] == 'mock-large-original-token'
+        assert receipt['attachment']['sha256'] == options['source_sha256']
+    assert transfers == [source.read_bytes()]
+    client.session.post.assert_not_called()

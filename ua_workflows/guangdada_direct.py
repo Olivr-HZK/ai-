@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 import zipfile
 import requests
-from .guangdada_headless_ui import PRESETS,AVAILABLE_PRESETS,WEEKLY_PRESET,selected_presets,preset_scope_suffix,PresetUI,PreparationError,unique_visible,verified_sort
+from .guangdada_headless_ui import PRESETS,AVAILABLE_PRESETS,WEEKLY_PRESET,selected_presets,preset_scope_suffix,PresetUI,PreparationError,ordered_preset_context,unique_visible,verified_sort
 from .shared.config import DATA_DIR, STATE_ROOT, PROJECT_ROOT, project_env_path
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -354,7 +354,7 @@ def retryable_weekly_failure(row):
                                            'not available in your country', 'age-restricted', 'copyright claim'))
 
 
-def transfer(state,path,directory,output):
+def transfer(state,path,directory,output, *, retain_originals_only=False):
  state['phase']='downloading';write(path,state);rows=state['rows'];seen={};targets=[]
  retry_ids = state.get('retry_download_ad_ids')
  for i,r in enumerate(rows):
@@ -377,6 +377,15 @@ def transfer(state,path,directory,output):
  state['phase']='packing' if files else 'failed' if targets else 'no-media';write(path,state)
  text=report({**state,'phase':'complete'} if files else state);output.mkdir(parents=True,exist_ok=True);(output/'下载报告.md').write_text(report(state))
  if not files:write(path,state);return
+ if retain_originals_only:
+  manifest=output/'verified-originals.json'
+  members=[{k:media[k] for k in ('filename','bytes','sha256')}
+           for row in files for media in row.get('originals') or [row]]
+  write(manifest,{'files':members})
+  (output/'下载报告.md').write_text(text)
+  state.update(phase='complete', original_files_manifest={'path':str(manifest),'sha256':sha(manifest)})
+  write(path,state)
+  return
  revision=state.get('download_revision',0)
  archive=output/(state['preset']['key']+'_'+state['date']+(f'_retry{revision}' if revision else '')+'.zip');temporary=archive.with_name(archive.name+'.part')
  with zipfile.ZipFile(temporary,'w',compression=zipfile.ZIP_STORED,allowZip64=True) as z:
@@ -452,6 +461,8 @@ def main(argv=None):
  p.add_argument('--weekly-headless-shell',action='store_true')
  p.add_argument('--weekly-sort-mode',choices=['newest','estimate-full'])
  p.add_argument('--weekly-use-preset-dates',action='store_true')
+ p.add_argument('--weekly-filter-order-invariant',action='store_true')
+ p.add_argument('--weekly-retain-originals-only',action='store_true')
  p.add_argument('--inspect-normal-login',action='store_true')
  a=p.parse_args(argv)
  if a.sample_per_preset is not None and a.sample_per_preset<1:p.error('小样数量必须为正数')
@@ -463,6 +474,8 @@ def main(argv=None):
  if a.weekly_use_preset_dates and (a.only!='weekly_tool' or probe or a.weekly_sort_mode!='estimate-full'
                                    or a.sample_per_preset or a.max_pages):
   p.error('按周预设原样采集仅支持展示估值全量模式')
+ if (a.weekly_filter_order_invariant or a.weekly_retain_originals_only) and not a.weekly_use_preset_dates:
+  p.error('筛选顺序归一化仅用于保留预设日期的周批次')
  if not probe:ffprobe_binary()
  from playwright.sync_api import sync_playwright
  scope=selected_presets([a.only] if a.only else a.presets)
@@ -518,12 +531,14 @@ def main(argv=None):
     state=json.loads(path.read_text())
     if (state['date']!=a.date or state['preset']!=preset or state.get('sample_limit')!=a.sample_per_preset
         or state.get('sort_mode','newest')!=sort_mode
-        or bool(state.get('use_preset_dates'))!=a.weekly_use_preset_dates):raise Paused('断点日期/范围或排序不同')
+        or bool(state.get('use_preset_dates'))!=a.weekly_use_preset_dates
+        or bool(state.get('filter_order_invariant'))!=a.weekly_filter_order_invariant):raise Paused('断点日期/范围或排序不同')
    else:
     state={'schema':2,'date':a.date,'preset':preset,'phase':'not-started','rows':[],'sample_limit':a.sample_per_preset,'skip_confirmed_relaunch':True}
     if weekly:
      state['sort_mode']=sort_mode
      state['use_preset_dates']=a.weekly_use_preset_dates
+     if a.weekly_filter_order_invariant:state['filter_order_invariant']=True
     write(path,state)
    states.append((state,path))
   if a.command not in ['download-collected','retry-failed'] and any(s['phase'] not in ['addresses-saved','complete','downloading','packing','no-media'] for s,_ in states):
@@ -551,9 +566,11 @@ def main(argv=None):
       evidence=output/state['preset']['key'];evidence.mkdir(exist_ok=True)
       try:
        print(json.dumps({'stage':'prepare','preset':state['preset']['preset'],'date':a.date},ensure_ascii=False),flush=True)
-       proof=PresetUI(page,reader,0,json.loads(a.selectors.read_text()) if a.selectors else None,timeout=60).prepare(state['preset'],a.date,evidence, **({'approved_filter_sha256': a.approved_preset_sha256, 'sort_mode': sort_mode, 'use_preset_dates': a.weekly_use_preset_dates} if weekly else {}))
+       proof=PresetUI(page,reader,0,json.loads(a.selectors.read_text()) if a.selectors else None,timeout=60).prepare(state['preset'],a.date,evidence, **({'approved_filter_sha256': a.approved_preset_sha256, 'sort_mode': sort_mode, 'use_preset_dates': a.weekly_use_preset_dates, 'filter_order_invariant': a.weekly_filter_order_invariant} if weekly else {}))
        context=reader.call('context')
-       if state.get('context') and canonical(context)!=canonical(state['context']):raise Paused('恢复条件与原断点不符')
+       compare_context = ordered_preset_context if a.weekly_filter_order_invariant else lambda value: value
+       if state.get('context') and canonical(compare_context(context))!=canonical(compare_context(state['context'])):
+        raise Paused('恢复条件与原断点不符')
        if state.get('pending_page') or state.get('next_intent'):
         target=(state.get('next_intent') or state['pending_page'])['pageNumber']+(1 if state.get('next_intent') else 0)
         if weekly and a.weekly_use_preset_dates and target!=proof['pageNumber']:
@@ -587,6 +604,8 @@ def main(argv=None):
                                           else r.get('state')=='failed')]
     if not failures:continue
     if state.get('archive'):state.setdefault('archive_history',[]).append(state.pop('archive'))
+    if state.get('original_files_manifest'):
+     state.pop('original_files_manifest')
     state['download_revision']=state.get('download_revision',0)+1
     if a.weekly_use_preset_dates:
      state['retry_download_ad_ids'] = sorted({r['adId'] for r in failures})
@@ -596,7 +615,8 @@ def main(argv=None):
     if Path(state['archive']['path']).exists() and sha(Path(state['archive']['path']))==state['archive']['sha256']:continue
     raise Paused('原交付ZIP缺失或变化，未覆盖')
    if state['phase'] in ['addresses-saved','downloading','packing','no-media'] or a.command=='download-collected' and state['rows']:
-    transfer(state,path,work/(state['preset']['key']+'_files'),output/state['preset']['key'])
+    transfer(state,path,work/(state['preset']['key']+'_files'),output/state['preset']['key'],
+             retain_originals_only=a.weekly_retain_originals_only)
     print(json.dumps({'stage':'download-finished','preset':state['preset']['preset'],'success':sum(r.get('state')=='complete' for r in state['rows']),'failed':sum(r.get('state')=='failed' for r in state['rows']),'archive':state.get('archive')},ensure_ascii=False),flush=True)
   complete=not attention and all(s['phase'] in ['complete','no-media'] for s,_ in states)
   all_media=all(r.get('state') in ['complete','dateExcluded','relaunchExcluded'] or r.get('state')=='duplicate' and r.get('filename') for s,_ in states for r in s['rows'])

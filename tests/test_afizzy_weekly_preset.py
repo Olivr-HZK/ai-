@@ -175,3 +175,15 @@ def test_preset_download_retry_leaves_source_restrictions_held():
                    "Sign in to confirm you're human."):
         assert not retryable_weekly_failure({'state': 'failed', 'reason': reason})
     assert not retryable_weekly_failure({'state': 'missing', 'reason': 'No visible original'})
+
+
+def test_weekly_preset_ignores_only_input_and_selected_order():
+    context = normalized_context('', '')
+    context['inputs'] += [{'label': '国家', 'value': '美国'}, {'label': '新广告', 'checked': True}]
+    context['selected'] = [{'label': '', 'text': '新广告'}, {'label': '', 'text': '美国'}]
+    reordered = {**context, 'inputs': list(reversed(context['inputs'])),
+                 'selected': list(reversed(context['selected']))}
+    approved = ui.preset_filter_digest(context, ['', ''], order_invariant=True)
+    assert ui.preset_filter_digest(reordered, ['', ''], order_invariant=True) == approved
+    reordered['inputs'][0] = {'label': '新广告', 'checked': False}
+    assert ui.preset_filter_digest(reordered, ['', ''], order_invariant=True) != approved

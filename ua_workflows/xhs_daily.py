@@ -740,13 +740,13 @@ def verify_row(actual, expected, attachment_fields=()):
         if not ok:raise ValueError('Readback mismatch: '+name)
 
 
-def upload_attachment(client,config,path,name):
+def upload_attachment(client,config,path,name, *, checkpoint=None):
     if path.stat().st_size<=20*1024*1024:
         from ua_workflows.social_chat_mixed_delivery import upload
         return upload(client,config,path,name)
     # Official Drive media prepare/part/finish API for files above the upload_all limit.
     import zlib
-    checkpoint=path.with_suffix(path.suffix+'.feishu-upload.json');digest=sha(path)
+    checkpoint=checkpoint or path.with_suffix(path.suffix+'.feishu-upload.json');digest=sha(path)
     state=load(checkpoint) if checkpoint.exists() else None
     if state and (state['sha256']!=digest or state['app_token']!=config['feishu']['app_token']):raise ValueError('Upload checkpoint identity mismatch')
     if state and state.get('file_token'):return state['file_token']

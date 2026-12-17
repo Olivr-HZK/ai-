@@ -72,7 +72,13 @@ def selected(locator):
     }''')
 
 
-def preset_filter_digest(context, dates):
+def ordered_preset_context(context):
+    return {**context, **{
+        name: sorted(context[name], key=lambda value: json.dumps(value, sort_keys=True, ensure_ascii=False))
+        for name in ('inputs', 'selected')}}
+
+
+def preset_filter_digest(context, dates, *, order_invariant=False):
     """Hash the visible filters, excluding the approved date controls."""
     values = {date for date in dates if date}
     values |= {date.replace('-', '/') for date in values}
@@ -88,6 +94,8 @@ def preset_filter_digest(context, dates):
     frozen = {**context, 'inputs': inputs, 'selected': selected,
               'query': [[key, mask(value) if re.search(r'date|time', key, re.I) else value]
                         for key, value in context['query']]}
+    if order_invariant:
+        frozen = ordered_preset_context(frozen)
     return hashlib.sha256(json.dumps(frozen, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -236,19 +244,26 @@ class PresetUI:
                 'preset_filter_sha256': preset_filter_digest(context, dates),
                 'preset_observation': observation, 'visible_filters': context}
 
-    def prepare(self, preset, value, evidence, *, approved_filter_sha256=None, sort_mode='newest', use_preset_dates=False):
+    def prepare(self, preset, value, evidence, *, approved_filter_sha256=None, sort_mode='newest', use_preset_dates=False, filter_order_invariant=False):
         self.page.screenshot(path=str(evidence / 'before.png'), full_page=True)
         after = self.apply_preset(preset)
         weekly = preset == WEEKLY_PRESET
         preset_filter = None
         preset_date_evidence = None
         if weekly:
-            context = self.bridge.call('context', self.tab_id)
-            preset_filter = preset_filter_digest(context, self.read_dates())
             if use_preset_dates:
-                preset_date_evidence = self.read_preset_dates()
-                if preset_date_evidence != {'range_option': '30', 'custom_dates': ['', '']}:
-                    raise PreparationError('应用周预设后未读回 30 天及空的自定义日期框')
+                def observe_approved_preset():
+                    dates = self.read_preset_dates()
+                    if dates != {'range_option': '30', 'custom_dates': ['', '']}:
+                        return None
+                    context = self.bridge.call('context', self.tab_id)
+                    fingerprint = preset_filter_digest(context, dates['custom_dates'],
+                                                       order_invariant=filter_order_invariant)
+                    return (dates, fingerprint) if fingerprint == approved_filter_sha256 else None
+                preset_date_evidence, preset_filter = self.wait(observe_approved_preset, '周预设原生 30 天及已批准筛选读回')
+            else:
+                context = self.bridge.call('context', self.tab_id)
+                preset_filter = preset_filter_digest(context, self.read_dates(), order_invariant=filter_order_invariant)
             if approved_filter_sha256 != preset_filter:
                 raise PreparationError('周预设实际筛选快照未获批准或已变化')
             if sort_mode == 'estimate-full':
@@ -299,8 +314,11 @@ class PresetUI:
         if self.read_dates()!=expected_dates or use_preset_dates and self.read_preset_dates()!=preset_date_evidence:
             raise PreparationError('启动前日期发生变化')
         self.page.screenshot(path=str(evidence/'prepared.png'),full_page=True)
-        if weekly and preset_filter_digest(self.bridge.call('context', self.tab_id), expected_dates) != preset_filter:
-            raise PreparationError('覆盖日期后，周预设其他筛选条件变化')
+        if weekly:
+            actual_filter = preset_filter_digest(self.bridge.call('context', self.tab_id), expected_dates,
+                                                 order_invariant=filter_order_invariant)
+            if actual_filter != preset_filter:
+                raise PreparationError('页首稳定后，周预设筛选条件变化')
         proof = {'category':preset['category'],'preset':preset['preset'],'date_start':expected_dates[0],'date_end':expected_dates[1],'newestFirst':second.get('newestFirst') is True,'pageNumber':second['pageNumber'],'cardKeys':second['cardKeys'],'preset_observation':after}
         if weekly:
             proof.update(filter_sha256=preset_filter, verified_empty=bool(second['empty_marker']),
