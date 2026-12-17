@@ -1,0 +1,11 @@
+{
+  "pool_v2_enabled": false,
+  "audio_preprocessing_enabled": false,
+  "native_cast_preview_enabled": false,
+  "selective_role_swap_enabled": false,
+  "max_workers": 3,
+  "audio_workers": 1,
+  "audio_policy_version": "vocal-bgm-separation-v1",
+  "role_policy_version": "explicit-role-selection-v2",
+  "allow_automatic_paid_retry": false
+}
