@@ -29,6 +29,15 @@ def test_ci_guard_blocks_business_cli_network_and_shell():
     guard = sys.modules.get('ci_offline') or sys.modules.get('__main__')
     if not getattr(guard, 'GUARD_INSTALLED', False):
         pytest.skip('requires scripts/ci_offline.py guard')
+    # Probe the audit event without actually invoking ldconfig or modifying its cache.
+    path = '/sbin/ldconfig'
+    env = {'LC_ALL': 'C', 'LANG': 'C'}
+    with patch.object(sys, 'platform', 'linux'):
+        sys.audit('subprocess.Popen', path, [path, '-p'], None, env)
+        for args, child_env in [([], env), (['-p', '-C', 'other'], env),
+                                (['-p'], {**env, 'LD_PRELOAD': 'other'})]:
+            with pytest.raises(RuntimeError, match='CI'):
+                sys.audit('subprocess.Popen', path, [path, *args], None, child_env)
     for argv in (['lark-cli', 'base'], ['videolab', 'task', 'create'], ['sh', '-c', 'true'],
                  ['git', 'fetch'], ['git', '-c', 'alias.bad=!curl example.invalid', 'bad']):
         with pytest.raises(RuntimeError, match='CI'):

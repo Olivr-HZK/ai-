@@ -55,6 +55,12 @@ def install_guard():
             raise RuntimeError('CI forbids shell/exec escape')
         if event == 'subprocess.Popen':
             executable, argv, cwd, env = args
+            # ctypes.util.find_library("c") in threadpoolctl on the Linux runner.
+            # Permit only the exact read-only cache query with ctypes' clean environment.
+            if (sys.platform == 'linux' and executable == '/sbin/ldconfig'
+                    and argv == ['/sbin/ldconfig', '-p'] and cwd is None
+                    and env == {'LC_ALL': 'C', 'LANG': 'C'}):
+                return
             resolved = shutil.which(str(executable))
             if not resolved or str(Path(resolved).resolve()) not in allowed or isinstance(argv, str):
                 raise RuntimeError('CI forbids external business CLIs and shells')
