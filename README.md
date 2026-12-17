@@ -12,6 +12,20 @@
 
 完整流程、阶段现状和后续验收目标见 **[Afizzy 竞品素材流程与路线图](docs/afizzy-material-workflow.md)**（更新于2026-11-03）。未来方向不表示已实现，也不自动启动采集或复刻任务。
 
+## Mac mini 开发
+
+在 Mini 上打开 `/Users/ggbond/oliver/ua-dev`，交接分支为 `codex/mini-dev`。此目录有独立的 Git 仓库和 Python 环境。离线回归在开发目录执行。
+
+```sh
+cd ~/oliver/ua-dev
+git status -sb
+.venv/bin/python -B scripts/ci_offline.py
+```
+
+生产监听仍使用 `~/oliver/replica-listener` 和 `~/oliver/replica-weekly-listener`。开发目录不共享生产凭据、运行断点或任务数据。提交代码不会自动更新服务。旧的 11 月 3 日运行手册记录的是迁移前路径。
+
+本次两端的代码快照可用 `git for-each-ref refs/archive/ua-20261217/` 查看。用 `git show refs/archive/ua-20261217/mini` 查看原主监听改动。周监听、MacBook 主目录、周采集、换人 V2、音频实验和旧监听实验分别对应 `weekly`、`air`、`weekair`、`v2`、`select` 和 `listener`。这些本地引用由两台机器各自保存。
+
 ## 既有 VE / Arrow2 工作流
 
 仓库仍保留以下既有工作流，其入口及说明用于维护原业务，不作为 Afizzy 当前默认入口：

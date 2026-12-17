@@ -86,10 +86,10 @@ def observation(row, scope, template_key, *, same_as=None, compared=()):
     safety_keys = safety_checks_for(safety_policy)
     return {'id': row['id'], 'decision': 'keep', 'visually_inspected': True, 'reason': '固定离线审核格式夹具',
             'source_sha256s': hashes, 'viewed_original_sha256s': hashes, 'safety_source_sha256s': hashes,
-            'style_tagging_version': 'character-style-v2', 'style_tags': ['日式漫画'], 'style_reason': '固定格式证据',
+            'style_tagging_version': scope['policy']['style']['version'], 'style_tags': ['日式漫画'], 'style_reason': '固定格式证据',
             'review_policy': scope['policy']['content']['version'], 'content_safety_policy_version': safety_policy['version'],
             'content_safety_evidence': dict.fromkeys(safety_keys, '固定格式证据'),
-            'checks': {**dict.fromkeys(safety_keys, 'absent'), 'warm_wholesome': 'yes',
+            'checks': {**dict.fromkeys(safety_keys, 'absent'), 'warm_wholesome': 'yes', 'meme_format': 'no_match',
                        'real_person_presence': 'absent', 'primary_subject': 'male',
                        'male_character_display': 'yes', 'female_oriented_appeal': 'yes'},
             'language_tags': ['日语'], 'language_reason': '固定格式证据',
