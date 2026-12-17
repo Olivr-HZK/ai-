@@ -308,8 +308,14 @@ def idle(labels):
     status = read(ROOTS['daily']/'data/replica-pool-run/scheduler/status.json')
     require(-5 <= time.time() - status['at'] < 90 and
             all(not status[k] for k in ('active_groups', 'preparing', 'processes', 'ready'))
-            and not any(status.get(k) for k in ('reserved', 'paused_launch', 'waiting_for_selective_swap')),
+            and not any(status.get(k) for k in ('paused_launch', 'waiting_for_selective_swap')),
             '换人池在忙或心跳过期')
+    reservations = status.get('reserved') or {}
+    for video_key, rid in reservations.items():
+        require(isinstance(rid, str) and re.fullmatch(r'rec[a-zA-Z0-9]+', rid), '换人池隔离记录无法核实')
+        record = read(ROOTS['daily']/'data/replica-pool-run/scheduler/records'/f'{rid}.json')
+        require(record.get('record_id') == rid and record.get('video_key') == video_key
+                and record.get('phase') == 'quarantined', '换人池有仍可继续执行的保留任务')
     for label in set(labels) & WORKERS.keys():
         runtime = WORKERS[label]
         progress = read(runtime/'progress.json')
@@ -449,7 +455,8 @@ class Mini:
                     if read(ROOTS['daily']/'data/replica-pool-run/scheduler/status.json')['at'] < started:
                         return False
                 elif label == TRANSLATE:
-                    if read(ROOTS['daily']/'data/replica-pool-translate/guard-heartbeat.json')['at'] < started:
+                    heartbeat = read(ROOTS['daily']/'data/replica-pool-translate/guard-heartbeat.json')
+                    if heartbeat['at'] < started or heartbeat['phase'] not in {'scanned', 'working', 'idle'}:
                         return False
             return True
         wait_for(check, '服务恢复后心跳未通过', 150)

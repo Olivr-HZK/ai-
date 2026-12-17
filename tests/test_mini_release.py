@@ -195,6 +195,13 @@ def test_live_preflight_blocks_processing_and_stale_status(monkeypatch):
         monkeypatch.setattr(release, 'read', lambda path: {**status, key: value})
         with pytest.raises(RuntimeError, match='换人池'):
             release.idle([release.SWAP])
+    reserved = {**status, 'reserved': {'source1': 'recHeld'}}
+    record = {'record_id': 'recHeld', 'video_key': 'source1', 'phase': 'quarantined'}
+    monkeypatch.setattr(release, 'read', lambda path: record if path.name == 'recHeld.json' else reserved)
+    release.idle([release.SWAP])
+    record['phase'] = 'orphaned'
+    with pytest.raises(RuntimeError, match='保留任务'):
+        release.idle([release.SWAP])
     clock.now.return_value.hour = 3
     with pytest.raises(RuntimeError, match='调度'):
         release.idle([release.SWAP])

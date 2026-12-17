@@ -1098,6 +1098,60 @@ def test_ordinary_translation_reentry_checks_current_language_first(runner):
     runner.cli.assert_not_called()
 
 
+def test_pool_scan_batches_same_video_languages_then_resumes_each_row(runner, tmp_path):
+    from copy import deepcopy
+
+    rows = []
+    sources = {}
+    for index, (language, content) in enumerate((('日语', b'same video'),
+                                                ('德语', b'same video'),
+                                                ('法语', b'different video'))):
+        rid = f'recBatch{index}'
+        path = tmp_path / f'{rid}.mp4'
+        path.write_bytes(content)
+        sources[rid] = path
+        rows.append({'record_id': rid, 'fields': {
+            '需求名称': rid, '需求类型': '替换语言', '需求状态': '已验收', '复刻状态': '未启动',
+            '目标语言（单选）': language,
+            '原视频': [{'file_token': rid, 'name': 'same-name.mp4', 'size': len(content)}],
+        }})
+    remote = deepcopy(rows)
+    download = Mock(side_effect=lambda att, path: sources[att['file_token']])
+    runner.download = download
+    runner.ensure_job = Mock(return_value='shared-job')
+    runner.translation_job = Mock(return_value={'translation': {'source_language': 'en'}})
+    runner.notify = Mock()
+
+    def fe(method, route, **kwargs):
+        if method == 'PUT':
+            rid = route.rsplit('/', 1)[1]
+            next(item for item in remote if item['record_id'] == rid)['fields'].update(kwargs['json']['fields'])
+        else:
+            assert method == 'POST' and route.endswith('/records/search')
+            return {'items': deepcopy(remote)}
+    runner.fe = fe
+    with patch.object(pool, 'translate_many', return_value={'results': [{'ok': True, 'code': 'accepted'}]}) as submit:
+        handled = pool.submit_translation_groups(runner, rows)
+    assert handled == {'recBatch0', 'recBatch1'}
+    assert [row['fields']['复刻状态'] for row in remote] == ['翻译中', '翻译中', '未启动']
+    runner.ensure_job.assert_called_once()
+    submit.assert_called_once()
+    assert submit.call_args.args[1:4] == (['shared-job'], runner.ck, ['ja', 'de'])
+    assert submit.call_args.kwargs['trim'] == {'remove_cta': True, 'remove_gameplay': False}
+
+    for row, language in zip(remote[:2], ['ja', 'de']):
+        assert row['record_id'] in handled
+        runner.finish_pool_translation = Mock()
+        runner._run_row(row)
+        args = runner.finish_pool_translation.call_args
+        assert args.args[:2] == (row, language)
+        assert args.args[3]['job_id'] == 'shared-job'
+        assert args.kwargs == {'resume_only': True}
+    with patch.object(pool, 'translate_many') as replay:
+        assert pool.submit_translation_groups(runner, remote) == set()
+    replay.assert_not_called()
+
+
 @pytest.mark.parametrize('cached', [True, False])
 @pytest.mark.parametrize('unsafe', [None, 'unknown', 'ticket-mismatch'])
 def test_failed_shared_swap_replaces_upload_once_without_overwriting_receipts(runner, cached, unsafe):

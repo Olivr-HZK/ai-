@@ -23,7 +23,7 @@ from tempfile import TemporaryDirectory
 
 import requests
 from urllib.parse import quote
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -33,7 +33,7 @@ from ua_workflows.social_chat_mixed_delivery import upload  # noqa: E402
 from ua_workflows.replica_studio_api import BUSY as PLATFORM_BUSY, ReplicaAPI, ReplicaError, identifier, media_url, step_state  # noqa: E402
 from ua_workflows.replica_cli import Checkpoint  # noqa: E402
 from ua_workflows.replica_logo_workflow import _fetch_asset  # noqa: E402
-from ua_workflows.replica_translation import language_state, translate_many  # noqa: E402
+from ua_workflows.replica_translation import language_state, translate_many, translation_input  # noqa: E402
 from ua_workflows.replica_swap import swap_fallback_info, swap_status  # noqa: E402
 from ua_workflows.replica_cast_analysis import localize_cast_text  # noqa: E402
 from ua_workflows.replica_studio_api import (  # noqa: E402
@@ -891,6 +891,9 @@ class Runner:
         rid, f = row['record_id'], row['fields']
         job = progress['job_id']
         self.swap_audit.update(job_id=job, language=lang)
+        if progress.get('batch') and progress.get('linked_source'):
+            if self.translation_link_binding(row, job) != progress['linked_source']:
+                raise MultiPersonUnsupported('关联母版与原译制任务的绑定变化，保留原结果')
         if resume_only and not progress.get('story') and not progress.get('final'):
             current = self.read_pool_translation(job, lang)
             if self.recovery_translation and current != self.recovery_translation[2]:
@@ -942,6 +945,88 @@ class Runner:
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != saved['sha256']:
             raise MultiPersonUnsupported('已有译制文件与记录的哈希不符，请核对原任务和成品')
         return path
+
+    def bind_translation_row(self, row, status=None):
+        self.active_record = row['record_id']
+        self.expected_signature = input_signature(row)
+        self.claim_portraits = None
+        self.expected_status = status if status is not None else text(row['fields'].get('复刻状态'))
+
+    def submit_translation_group(self, members, source):
+        """Submit distinct languages together and leave each row ready for read-only delivery."""
+        with ExitStack() as locks:
+            admitted = []
+            for row, lang in members:
+                rid = identifier(row['record_id'])
+                fd = acquire(record_lock_path(self.dir, rid))
+                if fd is None:
+                    continue
+                locks.callback(os.close, fd)
+                path = self.dir / 'translation-resume' / f'{rid}.json'
+                self.bind_translation_row(row)
+                if path.exists():
+                    continue
+                try:
+                    live = self.check_claim()
+                except ClaimChanged:
+                    continue
+                if not live['fields'].get('复刻结果'):
+                    admitted.append((row, lang, path))
+            if len({lang for _, lang, _ in admitted}) < 2:
+                return set()
+
+            leader = admitted[0][0]
+            self.bind_translation_row(leader)
+            link, video, digest = source
+            if link:
+                master = self.ensure_master(link)
+            else:
+                if sha256_file(video) != digest:
+                    raise ClaimChanged('译制原视频内容变化')
+                master = {'path': video, 'job_id': None}
+            job = self.ensure_job(master)
+            master_binding = self.translation_link_binding(leader, job) if link else None
+            if link and not master_binding:
+                raise ClaimChanged('关联素材母版与本次译制任务不一致')
+            state = self.translation_job(job)
+            if translation_input(state, input_mode='original')['code'] == 'job_busy':
+                raise ReplicaError('translation_pending', '同源 Replica 任务仍在运行，下一轮重新核对')
+            source_language = (state.get('translation') or {}).get('source_language')
+            if not source_language and link:
+                language_field = self.record(MAIN, link).get('文案语言')
+                source_language = LANG.get(text(language_field[0] if isinstance(language_field, list)
+                                                and language_field else language_field))
+
+            bound = []
+            for row, lang, path in admitted:
+                if lang == source_language:
+                    continue
+                self.bind_translation_row(row)
+                try:
+                    self.check_claim()
+                    progress = {'record_id': row['record_id'], 'account_id': self.auth['account_id'],
+                                'signature': self.expected_signature, 'job_id': job, 'language': lang,
+                                'batch': True, 'linked_source': master_binding}
+                    save_private(path, progress)
+                    self.put(self.pool_table, row['record_id'],
+                             {'复刻状态': '翻译中', '执行说明': '已领取，正在提交同一原视频的多语言译制。'})
+                except ClaimChanged:
+                    continue
+                bound.append((row, lang))
+            for row, _ in bound:
+                self.bind_translation_row(row, '翻译中')
+                self.check_claim()
+            if link and self.translation_link_binding(leader, job) != master_binding:
+                raise ClaimChanged('提交前母版绑定变化')
+            languages = list(dict.fromkeys(lang for _, lang in bound))
+            if languages:
+                self.refresh_translation_session()
+                result = translate_many(self.api, [job], self.ck, languages, parts=('text', 'voice'),
+                                        source_language=source_language, input_mode='original',
+                                        trim={'remove_cta': True, 'remove_gameplay': False})
+                receipt = result['results'][0]
+                print('  同源译制', job, ','.join(languages), receipt['code'], flush=True)
+            return {row['record_id'] for row, _ in bound}
 
     def job_state(self, key):
         path = self.dir / 'jobs' / f'{key}.json'
@@ -1860,9 +1945,12 @@ class Runner:
                 raise MultiPersonUnsupported('本行已有译制附件，请先核对成品写表回执')
             try:
                 self.finish_pool_translation(row, lang, translation_path, translation,
-                                             resume_only=text(f.get('复刻状态')) != '继续执行')
+                                             resume_only=bool(translation.get('batch')) or
+                                             text(f.get('复刻状态')) != '继续执行')
             except ReplicaError as error:
-                if error.code != 'translation_pending':
+                temporary = error.code in {'read_failed', 'rate_limited', 'temporarily_rejected'} or (
+                    error.status is not None and error.status >= 500)
+                if error.code != 'translation_pending' and not (translation.get('batch') and temporary):
                     raise
             return
         if self.delivery_only and kind == '替换语言':
@@ -2181,6 +2269,61 @@ def pool_rows(runner):
         if not next_cursor or next_cursor == cursor:
             raise RuntimeError('需求池分页没有前进')
         cursor = next_cursor
+
+
+def submit_translation_groups(runner, rows):
+    """Find newly approved single-language rows that share the same translation input."""
+    pending = []
+    for row in rows:
+        fields = row['fields']
+        if (text(fields.get('需求类型')) != '替换语言' or text(fields.get('需求状态')) != '已验收'
+                or text(fields.get('复刻状态')) not in {'', '未启动', '继续执行'}
+                or fields.get('复刻结果') or uses_v2(row)):
+            continue
+        languages = target_languages(fields)
+        if len(languages) != 1 or languages[0] not in LANG:
+            continue
+        rid = identifier(row['record_id'])
+        if (runner.dir / 'translation-resume' / f'{rid}.json').exists():
+            continue
+        pending.append((row, LANG[languages[0]]))
+    if len({language for _, language in pending}) < 2:
+        return set()
+    groups, sources = {}, {}
+    for row, lang in pending:
+        fields = row['fields']
+        attachments = fields.get('原视频') or []
+        links = link_ids(fields.get('关联原素材'))
+        if len(attachments) == 1:
+            try:
+                video = runner.download(attachments[0], runner.source_path(attachments[0]))
+                digest = sha256_file(video)
+            except (OSError, requests.RequestException, ReplicaError, ValueError, KeyError) as error:
+                print('  暂未核对译制原视频', row['record_id'], type(error).__name__, flush=True)
+                continue
+            key, source = ('video', digest), (None, video, digest)
+        elif not attachments and len(links) == 1:
+            key, source = ('linked', links[0]), (links[0], None, None)
+        else:
+            continue
+        groups.setdefault(key, []).append((row, lang))
+        sources.setdefault(key, source)
+
+    handled = set()
+    for key, members in groups.items():
+        if len({lang for _, lang in members}) < 2:
+            continue
+        try:
+            handled.update(runner.submit_translation_group(members, sources[key]))
+        except Exception as error:
+            # The next scan reads saved row and Replica receipts before doing anything else.
+            handled.update(row['record_id'] for row, _ in members)
+            print('  同源译制本轮暂停', [row['record_id'] for row, _ in members],
+                  type(error).__name__, str(error)[:180], flush=True)
+        finally:
+            runner.active_record = None
+            runner.expected_signature = None
+    return handled
 
 
 def scheduler_account(args, paid=False, *, scan_only=False):
@@ -2557,13 +2700,19 @@ def main():
                     redo_unverified=a.redo_unverified)
     rows = pool_rows(runner)
     heartbeat('scanned')
+    types = {item.strip() for item in a.types.split(',') if item.strip()}
+    handled = set()
+    if types == {'替换语言'} and not a.plan and not a.only:
+        heartbeat('working')
+        handled = submit_translation_groups(runner, rows)
+        heartbeat('scanned')
     for row in rows:
         f = row['fields']
-        if a.only and row['record_id'] != a.only:
+        if row['record_id'] in handled or a.only and row['record_id'] != a.only:
             continue
         if uses_v2(row):
             continue
-        if text(f.get('需求类型')) not in {x.strip() for x in a.types.split(',') if x.strip()}:
+        if text(f.get('需求类型')) not in types:
             continue
         if text(f.get('需求状态')) != '已验收':
             continue
