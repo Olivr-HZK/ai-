@@ -49,3 +49,24 @@ apps/creative-platform/tests/__pycache__/
 
 # Replica CLI session credentials, per-account checkpoints and downloaded media
 data/replica-cli/
+
+# Local macOS files, virtual environments, browser traces and build products
+.DS_Store
+.env.*
+!.env.example
+.venv
+.venv.*
+.playwright-cli/
+*.egg-info/
+/build/
+node_modules/
+.openai/
+/apps/replica-studio-client/dist/
+/spark-auth-qr.png
+/outputs/
+/PRAGMA
+/docs/replica-cli-完整对话记录-*.md
+
+# Local run state, evidence and generated reports. Versioned fixtures stay tracked.
+/data/*
+/reports/*
