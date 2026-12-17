@@ -1006,7 +1006,7 @@ class Runner:
                     self.check_claim()
                     progress = {'record_id': row['record_id'], 'account_id': self.auth['account_id'],
                                 'signature': self.expected_signature, 'job_id': job, 'language': lang,
-                                'batch': True, 'linked_source': master_binding}
+                                'batch': True, 'linked_source': master_binding, 'source_sha256': digest}
                     save_private(path, progress)
                     self.put(self.pool_table, row['record_id'],
                              {'复刻状态': '翻译中', '执行说明': '已领取，正在提交同一原视频的多语言译制。'})
@@ -2273,21 +2273,30 @@ def pool_rows(runner):
 
 def submit_translation_groups(runner, rows):
     """Find newly approved single-language rows that share the same translation input."""
-    pending = []
+    pending, active_sources = [], set()
     for row in rows:
         fields = row['fields']
-        if (text(fields.get('需求类型')) != '替换语言' or text(fields.get('需求状态')) != '已验收'
-                or text(fields.get('复刻状态')) not in {'', '未启动', '继续执行'}
-                or fields.get('复刻结果') or uses_v2(row)):
+        if text(fields.get('需求类型')) != '替换语言' or uses_v2(row):
+            continue
+        rid = identifier(row['record_id'])
+        path = runner.dir / 'translation-resume' / f'{rid}.json'
+        status = text(fields.get('复刻状态'))
+        if path.exists():
+            if status in {'翻译中', '拼接中'}:
+                progress = json.loads(path.read_text())
+                if progress.get('batch') and progress.get('source_sha256'):
+                    active_sources.add(('video', progress['source_sha256']))
+                elif progress.get('batch') and progress.get('linked_source'):
+                    active_sources.add(('linked', progress['linked_source']['record_id']))
+            continue
+        if (text(fields.get('需求状态')) != '已验收' or status not in {'', '未启动', '继续执行'}
+                or fields.get('复刻结果')):
             continue
         languages = target_languages(fields)
         if len(languages) != 1 or languages[0] not in LANG:
             continue
-        rid = identifier(row['record_id'])
-        if (runner.dir / 'translation-resume' / f'{rid}.json').exists():
-            continue
         pending.append((row, LANG[languages[0]]))
-    if len({language for _, language in pending}) < 2:
+    if not active_sources and len({language for _, language in pending}) < 2:
         return set()
     groups, sources = {}, {}
     for row, lang in pending:
@@ -2311,6 +2320,9 @@ def submit_translation_groups(runner, rows):
 
     handled = set()
     for key, members in groups.items():
+        if key in active_sources:
+            handled.update(row['record_id'] for row, _ in members)
+            continue
         if len({lang for _, lang in members}) < 2:
             continue
         try:

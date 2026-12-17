@@ -1149,6 +1149,8 @@ def test_pool_scan_batches_same_video_languages_then_resumes_each_row(runner, tm
         assert args.kwargs == {'resume_only': True}
     with patch.object(pool, 'translate_many') as replay:
         assert pool.submit_translation_groups(runner, remote) == set()
+        sources['recBatch2'].write_bytes(b'same video')
+        assert pool.submit_translation_groups(runner, remote) == {'recBatch2'}
     replay.assert_not_called()
 
 
