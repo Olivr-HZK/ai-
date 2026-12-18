@@ -102,6 +102,8 @@ def managed(role, name):
     if not re.fullmatch(r'[A-Za-z0-9_./-]+', name) or any(
             x.startswith('.') or not x for x in name.split('/')):
         return False
+    if name == 'ua_workflows/replica_pool_language_append.py':
+        return role == 'daily'
     if name.startswith('ua_workflows/'):
         return name.endswith('.py') and not name.startswith(('ua_workflows/arrow2/', 'ua_workflows/video_enhancer/'))
     if role == 'watcher':

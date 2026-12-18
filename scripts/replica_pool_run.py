@@ -34,6 +34,10 @@ from ua_workflows.replica_studio_api import BUSY as PLATFORM_BUSY, ReplicaAPI, R
 from ua_workflows.replica_cli import Checkpoint  # noqa: E402
 from ua_workflows.replica_logo_workflow import _fetch_asset  # noqa: E402
 from ua_workflows.replica_translation import language_state, translate_many, translation_input  # noqa: E402
+from ua_workflows.replica_pool_language_append import (  # noqa: E402
+    advance as advance_language_append, requested_languages, source_signature as translation_source_signature,
+    translation_attachments,
+)
 from ua_workflows.replica_swap import swap_fallback_info, swap_status  # noqa: E402
 from ua_workflows.replica_cast_analysis import localize_cast_text  # noqa: E402
 from ua_workflows.replica_studio_api import (  # noqa: E402
@@ -887,8 +891,8 @@ class Runner:
             for key in ('竞品素材（图片/视频/Playable）去除男频', '复刻母版')
         }}
 
-    def finish_pool_translation(self, row, lang, path, progress, *, resume_only=False):
-        rid, f = row['record_id'], row['fields']
+    def prepare_pool_translation(self, row, lang, path, progress, *, resume_only=False, tag=None, announce=True):
+        rid = row['record_id']
         job = progress['job_id']
         self.swap_audit.update(job_id=job, language=lang)
         if progress.get('batch') and progress.get('linked_source'):
@@ -916,7 +920,8 @@ class Runner:
             else:
                 story = self.translation_file(story_info)
             # Save the verified translation before attempting local delivery.
-            self.put(self.pool_table, rid, {'复刻状态': '拼接中', '执行说明': '译制视频已生成，正在下载片尾并拼接。'})
+            if announce:
+                self.put(self.pool_table, rid, {'复刻状态': '拼接中', '执行说明': '译制视频已生成，正在下载片尾并拼接。'})
             self.swap_audit['stage'] = '片尾下载'
             for delay in (5, 15, 30, None):
                 try:
@@ -927,13 +932,20 @@ class Runner:
                         'read_failed', 'rate_limited', 'temporarily_rejected'}
                     if not temporary or delay is None:
                         raise ReplicaError('translation_cta_failed', '已生成的翻译视频已保存，片尾下载失败') from error
-                    self.put(self.pool_table, rid, {'执行说明': '译制视频已生成，片尾暂时无法下载，正在重试。'})
+                    if announce:
+                        self.put(self.pool_table, rid, {'执行说明': '译制视频已生成，片尾暂时无法下载，正在重试。'})
                     time.sleep(delay)
             self.swap_audit['stage'] = '翻译成品拼接'
-            final = self.assemble(story, cta, rid[-8:])
+            final = self.assemble(story, cta, tag or rid[-8:])
             progress.update(final={'path': str(final.resolve()), 'sha256': hashlib.sha256(final.read_bytes()).hexdigest()},
                             cta_language=cta_lang)
             save_private(path, progress)
+        return final
+
+    def finish_pool_translation(self, row, lang, path, progress, *, resume_only=False):
+        rid, f = row['record_id'], row['fields']
+        final = self.prepare_pool_translation(row, lang, path, progress, resume_only=resume_only)
+        job = progress['job_id']
         self.swap_audit['stage'] = '翻译成品回填'
         name = text(f.get('需求名称'))
         self.deliver_swap(rid, [final], [f'{name}.mp4'],
@@ -1006,6 +1018,7 @@ class Runner:
                     self.check_claim()
                     progress = {'record_id': row['record_id'], 'account_id': self.auth['account_id'],
                                 'signature': self.expected_signature, 'job_id': job, 'language': lang,
+                                'source_signature': translation_source_signature(row),
                                 'batch': True, 'linked_source': master_binding, 'source_sha256': digest}
                     save_private(path, progress)
                     self.put(self.pool_table, row['record_id'],
@@ -2021,6 +2034,7 @@ class Runner:
                 final, note = master['path'], '目标语言=源语言，视频本身即成品'
             else:
                 translation = {'record_id': rid, 'account_id': self.auth['account_id'], 'signature': input_signature(row),
+                               'source_signature': translation_source_signature(row),
                                'job_id': job, 'language': lang}
                 if not direct:
                     translation['linked_source'] = self.translation_link_binding(row, job)
@@ -2111,7 +2125,8 @@ class Runner:
         self.put(self.pool_table, rid, {'复刻结果': self.attach(final, f'{name}.mp4'), '复刻状态': '已完成', '执行说明': note})
         print('  done', name, '->', final)
 
-    def deliver_swap(self, rid, files, names, note, *, existing=None, saved_generation=None, binding_job_id=None):
+    def deliver_swap(self, rid, files, names, note, *, existing=None, saved_generation=None, binding_job_id=None,
+                     preserve=None):
         generation = dict(saved_generation or self.swap_audit)
         if self.active_record and self.active_record != rid:
             raise ClaimChanged('回填目标与领取记录不同，已停止写入')
@@ -2144,9 +2159,13 @@ class Runner:
                      'size': path.stat().st_size} for path, name in zip(files, names)]
         if existing:
             identity = [{'name': a['name'], 'size': a['size'], 'file_token': a['file_token']} for a in existing]
+        if preserve is not None:
+            identity = preserve + identity
         key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         path = self.dir / 'deliveries' / rid / (key + '.json')
-        journal = json.loads(path.read_text()) if path.exists() else {'identity': identity, 'attachments': [{'file_token': a['file_token']} for a in existing or []]}
+        journal = (json.loads(path.read_text()) if path.exists() else
+                   {'identity': identity, 'attachments': [
+                       {'file_token': a['file_token']} for a in (preserve if preserve is not None else existing or [])]})
         if generation.get('selected_roles'):
             owner = journal.get('generation')
             if owner and any(owner.get(k) != generation[k] for k in ('tag', 'record_id', 'queue_ticket', 'selected_roles')):
@@ -2160,7 +2179,12 @@ class Runner:
             raise MultiPersonUnsupported('成品写表回执待核对，禁止重放写入')
         if journal.get('phase') in {'upload_intent', 'upload_unknown'}:
             raise MultiPersonUnsupported('附件上传回执待核对，禁止重复上传')
-        for index in range(len(journal['attachments']), len(files)):
+        def verify_preserved():
+            if preserve is not None and translation_attachments(current_record()) != preserve:
+                raise ClaimChanged('原成品附件变化，等待核对后追加')
+
+        verify_preserved()
+        for index in range(len(journal['attachments']) - len(preserve or []), len(files)):
             self.check_claim()
             self.check_recovery_translation()
             journal['phase'] = 'upload_intent'; save_private(path, journal)
@@ -2183,6 +2207,7 @@ class Runner:
                 raise MultiPersonUnsupported('原生成回执与当前任务不一致，停止回填')
         if generation.get('queue_ticket'):
             journal['generation'] = {**generation, 'stage': '成品回填'}
+        verify_preserved()
         journal['phase'] = 'write_intent'; save_private(path, journal)
         try:
             self.put(self.pool_table, rid, fields)
@@ -2336,6 +2361,39 @@ def submit_translation_groups(runner, rows):
             runner.active_record = None
             runner.expected_signature = None
     return handled
+
+
+def run_language_append(runner, row, legacy_path, heartbeat):
+    """Return whether the row belongs to the additional-language flow."""
+    rid = identifier(row['record_id'])
+    path = runner.dir / 'translation-append' / rid / 'state.json'
+    selected = requested_languages(row, LANG)
+    if not legacy_path.is_file():
+        if len(selected) > 1 and text(row['fields'].get('复刻状态')) == '已完成':
+            print('  原行补译待核对，缺少原任务断点', rid, flush=True)
+        return False
+    legacy = json.loads(legacy_path.read_text())
+    if not path.exists() and not (set(selected) - {legacy.get('language')}):
+        return False
+    if text(row['fields'].get('复刻状态')) in {'失败', '待补充信息', WAITING_FOR_CAST_INPUT, '需人工处理'}:
+        return True
+    fd = acquire(record_lock_path(runner.dir, rid))
+    if fd is None:
+        return True
+    heartbeat('working')
+    runner.bind_translation_row(row)
+    runner.swap_audit = {'record_id': rid, 'job_id': legacy['job_id']}
+    try:
+        advance_language_append(runner, row, legacy, path, LANG, text(row['fields'].get('需求名称')) or rid)
+    except (ClaimReadFailed, ClaimChanged, MultiPersonUnsupported, ReplicaError, requests.RequestException,
+            OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print('  原行补译待核对', rid, getattr(error, 'code', type(error).__name__), str(error)[:200], flush=True)
+    finally:
+        os.close(fd)
+        runner.active_record = None
+        runner.expected_signature = None
+        heartbeat('scanned')
+    return True
 
 
 def scheduler_account(args, paid=False, *, scan_only=False):
@@ -2730,6 +2788,9 @@ def main():
             continue
         status = text(f.get('复刻状态'))
         translation_path = runner.dir / 'translation-resume' / f'{row["record_id"]}.json'
+        if (text(f.get('需求类型')) == '替换语言' and not a.plan
+                and run_language_append(runner, row, translation_path, heartbeat)):
+            continue
         resume = text(f.get('需求类型')) == '替换语言' and status in {'翻译中', '拼接中'} and translation_path.is_file()
         if status in {'已完成', '待补充信息', WAITING_FOR_CAST_INPUT, '需人工处理', '失败'} or (status in BUSY and not resume):
             continue

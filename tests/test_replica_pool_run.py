@@ -1154,6 +1154,116 @@ def test_pool_scan_batches_same_video_languages_then_resumes_each_row(runner, tm
     replay.assert_not_called()
 
 
+@pytest.mark.parametrize('previously_delivered', [True, False])
+def test_editing_original_translation_row_keeps_assets_and_only_pays_for_new_language(runner, tmp_path,
+                                                                                   previously_delivered):
+    from copy import deepcopy
+
+    rid, job = 'recAddLanguage', 'old-job'
+    source = tmp_path / 'source.mp4'
+    source.write_bytes(b'original video')
+    old = {'file_token': 'tok-ja', 'name': 'original-ja.mp4', 'size': 12}
+    fields = {'需求名称': '换语言验收', '需求类型': '替换语言', '需求状态': '已验收',
+              '复刻状态': '已完成' if previously_delivered else '翻译中',
+              '目标语言（单选）': '日语',
+              '原视频': [{'file_token': 'source', 'name': source.name, 'size': source.stat().st_size}],
+              '复刻结果': [old] if previously_delivered else []}
+    row = {'record_id': rid, 'fields': fields}
+    legacy_path = runner.dir / 'translation-resume' / (rid + '.json')
+    progress = {'account_id': 'offline', 'record_id': rid, 'job_id': job, 'language': 'ja',
+                'signature': pool.input_signature(row)}
+    if previously_delivered:
+        progress['final'] = {'sha256': 'old-final-hash'}
+        pool.save_private(runner.dir / 'deliveries' / rid / 'historic.json', {
+            'phase': 'complete', 'identity': [{**old, 'sha256': 'old-final-hash'}],
+            'attachments': [{'file_token': old['file_token']}]})
+    pool.save_private(legacy_path, progress)
+    runner.ck.put('uploads', 'source', {'ids': [job], 'stage': 'uploaded',
+                                       'identity': {'sha256': sha256_file(source)}})
+    trim = {'remove_cta': True, 'remove_gameplay': False}
+    options = {'languages': ['ja'], 'parts': ['text', 'voice'], 'input': 'original', 'trim': trim,
+               'source_language': 'en'}
+    runner.ck.put('translations', job, {'attempts': [{'stage': 'accepted', 'revision': 8, 'options': options,
+        'receipt': {'id': job, 'revision': 9, 'last_action': 'translate'}}]})
+    language_state = {'ja': 'running'}
+    def job_state(_):
+        return {'id': job, 'source_file': source.name, 'revision': 11,
+                'status': 'translating' if 'running' in language_state.values() else 'completed',
+                'translation': {'source_language': 'en', 'languages': {
+                    lang: {'status': status, 'input': 'original', 'parts': ['text', 'voice'], 'trim_removed': [],
+                           'video_file': f'{lang}/video.mp4'} for lang, status in language_state.items()}}}
+    runner.api.job.side_effect = job_state
+    runner.api.translation_settings.return_value = {'available': True, 'text_available': True}
+    def submit(current, options):
+        assert current['id'] == job and options['languages'] == ['de']
+        language_state['de'] = 'running'
+        return {'id': job, 'revision': 11, 'last_action': 'translate'}
+    runner.api.translate.side_effect = submit
+    runner.download = Mock(return_value=source)
+    uploads = {old['file_token']: old}
+    writebacks, unconfirmed_writes = [], []
+    def fe(method, route, **kwargs):
+        if method == 'POST' and route.endswith('/records/search'):
+            return {'items': [deepcopy(row)]}
+        assert method == 'PUT'
+        patch_fields = deepcopy(kwargs['json']['fields'])
+        if '复刻结果' in patch_fields:
+            patch_fields['复刻结果'] = [uploads[a['file_token']] for a in patch_fields['复刻结果']]
+            if previously_delivered and not unconfirmed_writes:
+                unconfirmed_writes.append(patch_fields)
+                raise TimeoutError('simulated missing write receipt')
+            writebacks.append(deepcopy(patch_fields['复刻结果']))
+        fields.update(patch_fields)
+    runner.fe = fe
+    def assemble(story, cta, tag):
+        out = tmp_path / (tag + '.mp4')
+        out.write_bytes(story.read_bytes() + b'-cta')
+        return out
+    def attach(file, name):
+        lang = file.read_bytes().decode().split('-')[0]
+        token = f'new-{lang}'
+        uploads[token] = {'file_token': token, 'name': name, 'size': file.stat().st_size}
+        return [{'file_token': token}]
+    for lang in ('ja', 'de'):
+        (tmp_path / (lang + '.mp4')).write_text(lang)
+    runner.download_pool_translation = Mock(side_effect=lambda _, lang: tmp_path / (lang + '.mp4'))
+    runner.cta_for = Mock(side_effect=lambda lang: (source, lang))
+    runner.assemble = Mock(side_effect=assemble)
+    runner.attach = Mock(side_effect=attach)
+    fields['目标语言'] = ['日语', '德语']
+    scan = lambda: pool.run_language_append(runner, deepcopy(row), legacy_path, lambda _: None)
+    assert scan()
+    runner.api.translate.assert_not_called()
+    assert not writebacks
+    language_state['ja'] = 'completed'
+    if not previously_delivered:
+        assert scan() and len(writebacks) == 1
+        runner.api.translate.assert_not_called()
+        old = writebacks[0][0]
+    assert scan()
+    runner.api.translate.assert_called_once()
+    assert scan() and fields['复刻结果'] == [old]
+    runner.ck = pool.Checkpoint(runner.ck.path, 'offline')
+    language_state['de'] = 'completed'
+    assert scan()
+    if previously_delivered:
+        assert fields['复刻结果'] == [old]
+        assert scan()
+        assert runner.attach.call_count == 1 and len(unconfirmed_writes) == 1
+        fields.update(unconfirmed_writes[0])
+    assert scan() and scan()
+    assert fields['复刻状态'] == '已完成'
+    assert fields['复刻结果'][0] == old
+    assert fields['复刻结果'][1]['file_token'] == 'new-de'
+    assert len(writebacks) == (0 if previously_delivered else 2)
+    assert [call.args[1] for call in runner.download_pool_translation.call_args_list] == (
+        ['de'] if previously_delivered else ['ja', 'de'])
+    fields['目标语言'].append('法语')
+    fields['原视频'][0]['file_token'] = 'changed-source'
+    assert scan()
+    runner.api.translate.assert_called_once()
+
+
 @pytest.mark.parametrize('cached', [True, False])
 @pytest.mark.parametrize('unsafe', [None, 'unknown', 'ticket-mismatch'])
 def test_failed_shared_swap_replaces_upload_once_without_overwriting_receipts(runner, cached, unsafe):
