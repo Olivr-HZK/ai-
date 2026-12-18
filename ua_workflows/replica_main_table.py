@@ -25,7 +25,6 @@ from ua_workflows.social_chat_replica import APP, TABLE, State, ReplicaFeishu, s
 from ua_workflows.replica_recovery import UNKNOWN
 from ua_workflows.replica_error_messages import describe_error, progress_error
 from ua_workflows.shared.config import DATA_DIR
-from ua_workflows import replica_weekly_table as weekly
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / 'config/replica_main_table.json'
@@ -38,6 +37,15 @@ ACTIONS = ['替换logo', '替换语言']
 WEEKLY_TABLE = 'tblXooXCcXYgXfPj'
 
 
+def weekly_module():
+    from ua_workflows import replica_weekly_table
+    return replica_weekly_table
+
+
+def weekly_context(settings):
+    return weekly_module().context(settings) if settings.get('workflow_id') else None
+
+
 def request_action(value):
     choices = [value] if isinstance(value, str) else value
     if not isinstance(choices, list) or not choices or any(x not in ACTIONS for x in choices):
@@ -47,7 +55,7 @@ def request_action(value):
 
 def config(path=CONFIG):
     v = daily.load(path)
-    table = weekly.context(v)
+    table = weekly_context(v)
     if ((table is None and (v.get('app_token') != APP or v.get('table_id') not in (TABLE, WEEKLY_TABLE)))
             or v.get('trigger_mode') != 'request_type' or v.get('trigger_field') != TYPE
             or v.get('trigger_values') != ACTIONS
@@ -162,9 +170,9 @@ class MainTableFeishu(ReplicaFeishu):
 class MainState(PoolState):
     def __init__(self, root, settings):
         root = Path(root).resolve()
-        table = weekly.context(settings)
+        table = weekly_context(settings)
         if table:
-            weekly.check_runtime(root)
+            weekly_module().check_runtime(root)
         identity = {'workflow': settings['workflow_id'] if table else 'main_table_replica',
                     'app_token': table.app_token if table else APP, 'table_id': settings.get('table_id', TABLE),
                     'source_field': SOURCE, 'target_field': RESULT}
@@ -220,7 +228,7 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
     def __init__(self, state, settings, *args, feishu=None, **kwargs):
         owned = feishu is None
         self.table_id = settings.get('table_id', TABLE)
-        self.weekly_table = weekly.context(settings)
+        self.weekly_table = weekly_context(settings)
         if self.weekly_table and kwargs.get('api_factory') is None:
             from .replica_studio_api import ReplicaAPI
             def weekly_api():
@@ -319,7 +327,7 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
                     continue
             row = record(self.feishu, self.route, rid)
             f = row['fields']
-            delivery = weekly.delivered_source(row, table, SOURCE) if table else None
+            delivery = weekly_module().delivered_source(row, table, SOURCE) if table else None
             if table and not delivery:
                 continue
             if request_action(f.get(TYPE)) == '替换语言' and f.get(RESULT):
@@ -397,7 +405,7 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
             table = getattr(self, 'weekly_table', None)
             item = plan(row, existing_logo=True, week=self.settings if table else None)
             if table:
-                item['weekly_delivery'] = weekly.delivered_source(row, table, SOURCE)
+                item['weekly_delivery'] = weekly_module().delivered_source(row, table, SOURCE)
                 if not item['weekly_delivery']:
                     raise DemandBlocked('无法核验周表原件归属')
             attachments = [source_identity(v) for v in fields[RESULT]]
@@ -496,7 +504,7 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
         table = getattr(self, 'weekly_table', None)
         if table:
             self.validate_destination_fields(self.feishu.listing(self.route + '/fields'))
-            proof = weekly.delivered_source(row, table, SOURCE)
+            proof = weekly_module().delivered_source(row, table, SOURCE)
             valid = valid and bool(proof) and proof == item.get('weekly_delivery')
             hashes = (proof or {}).get('attachment_sha256s')
             if hashes and value.get('source_sha256'):
@@ -583,10 +591,10 @@ def main(argv=None):
     p.add_argument('--poll-interval', type=float, default=15)
     p.add_argument('--background', action='store_true')
     args = p.parse_args(argv); settings = config(args.config)
-    table = weekly.context(settings)
-    args.run_dir = args.run_dir or (weekly.RUNTIME if table or settings['table_id'] == WEEKLY_TABLE else DATA_DIR / 'replica-main-table-worker')
+    table = weekly_context(settings)
+    args.run_dir = args.run_dir or (weekly_module().RUNTIME if table or settings['table_id'] == WEEKLY_TABLE else DATA_DIR / 'replica-main-table-worker')
     if table:
-        weekly.check_runtime(args.run_dir)
+        weekly_module().check_runtime(args.run_dir)
     if args.action == 'pause':
         save_private(args.run_dir / 'pause-requested', {'requested_at': time.time()}); return
     if args.action == 'status':
@@ -603,7 +611,7 @@ def main(argv=None):
         if table:
             obj.validate_destination_fields(obj.feishu.listing(obj.route + '/fields'))
         print(json.dumps({'requested_record_ids': [r['record_id'] for r in obj.requested_rows()
-                                                   if not table or weekly.delivered_source(r, table, SOURCE)],
+                                                   if not table or weekly_module().delivered_source(r, table, SOURCE)],
                           'business_submitted': False, 'table_id': settings['table_id']},
                          ensure_ascii=False)); return
     if not settings.get('watcher_enabled') or not 1 <= args.poll_interval <= 300:
