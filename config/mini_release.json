@@ -3,11 +3,27 @@
   "profiles": {
     "daily": {
       "source": "4e0e8b9028bbfb15e6a31f6fba6d608a312a0d5b",
-      "promote": []
+      "promote": [
+        "ua_workflows/replica_main_table.py",
+        "ua_workflows/replica_main_translation.py",
+        "ua_workflows/social_chat_replica.py"
+      ]
     },
     "watcher": {
       "source": "e2c8abc04ebfe9d92bbc5962ddfd5807925d7a8e",
-      "promote": []
+      "promote": [],
+      "retain": [
+        "ua_workflows/replica_cli.py",
+        "ua_workflows/replica_main_fixed_logo.py",
+        "ua_workflows/replica_main_images.py",
+        "ua_workflows/replica_main_table.py",
+        "ua_workflows/replica_main_translation.py",
+        "ua_workflows/replica_pool_scheduler.py",
+        "ua_workflows/replica_pool_selective.py",
+        "ua_workflows/replica_products.py",
+        "ua_workflows/replica_recovery.py",
+        "ua_workflows/social_chat_replica.py"
+      ]
     },
     "weekly": {
       "source": "bb926c0bae48b9535a5b6eb6263b9bcbe918ade5",
@@ -20,6 +36,18 @@
         "ua_workflows/guangdada_direct.py",
         "ua_workflows/guangdada_headless_ui.py",
         "ua_workflows/xhs_daily.py"
+      ],
+      "retain": [
+        "ua_workflows/replica_cli.py",
+        "ua_workflows/replica_main_fixed_logo.py",
+        "ua_workflows/replica_main_images.py",
+        "ua_workflows/replica_main_table.py",
+        "ua_workflows/replica_main_translation.py",
+        "ua_workflows/replica_pool_scheduler.py",
+        "ua_workflows/replica_pool_selective.py",
+        "ua_workflows/replica_products.py",
+        "ua_workflows/replica_recovery.py",
+        "ua_workflows/social_chat_replica.py"
       ]
     }
   }

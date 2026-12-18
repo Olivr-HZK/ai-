@@ -44,7 +44,7 @@ def plan_images(row, source_field, *, product='afizzy'):
     if not isinstance(target, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', target):
         raise DemandBlocked('原素材目标日期缺失或不明确')
     try:
-        brand_reference = (Path(__file__).with_name('replica_assets') / 'afmuse-brand.png'
+        brand_reference = (Path(__file__).with_name('afmuse-brand.png')
                            if product == 'afmuse' else REFERENCE)
         reference = image_identity(brand_reference)
     except ReplicaError as error:

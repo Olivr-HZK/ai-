@@ -213,6 +213,7 @@ def test_weekly_change_is_only_routed_to_installed_role():
     assert release.project('watcher', {}, base, new, []) == {}
     assert release.project('daily', {}, base, new, []) == {}
     assert release.project('weekly', {path: b'prior'}, base, new, [path]) == {('weekly', path): b'next'}
+    assert release.project('weekly', {path: b'prior'}, base, new, [], [path]) == {('weekly', path): b'prior'}
 
 
 def test_watchers_with_unknowns_block_only_affected_release(monkeypatch):
@@ -248,7 +249,7 @@ def test_manual_pause_preserved(monkeypatch, tmp_path):
     worker.write_text('already paused')
     monkeypatch.setattr(release, 'WORKERS', {release.MAIN: tmp_path})
     monkeypatch.setattr(release, 'launch_state', lambda _: 'running')
-    monkeypatch.setattr(release, 'idle', lambda _: None)
+    monkeypatch.setattr(release, 'idle', lambda *_: None)
     root = str(release.ROOTS['daily'])
     monkeypatch.setattr(release, 'read_plist', lambda label: {
         'WorkingDirectory': root, 'Label': label, 'ProgramArguments': [root+'/start']})
@@ -275,7 +276,7 @@ def test_commands_from_baseline_through_rollback(fixture, monkeypatch):
     source.package.side_effect = {old['commit']: a, new['commit']: b}.__getitem__
     monkeypatch.setattr(release, 'head', lambda check_remote=False: tip)
     monkeypatch.setattr(release, 'git', Mock())
-    monkeypatch.setattr(release, 'Mini', lambda labels, token: Controller(token))
+    monkeypatch.setattr(release, 'Mini', lambda labels, token, main_unknowns=None: Controller(token))
     monkeypatch.setattr(release, 'launch_state', lambda _: 'running')
     monkeypatch.setattr(release, 'schedule_hashes', lambda: {})
     monkeypatch.setattr(release, 'validate_candidate', Mock())

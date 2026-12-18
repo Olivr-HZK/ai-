@@ -104,7 +104,7 @@ def managed(role, name):
         return False
     if name == 'ua_workflows/replica_pool_language_append.py':
         return role == 'daily'
-    if name == 'ua_workflows/replica_assets/afmuse-brand.png':
+    if name == 'ua_workflows/afmuse-brand.png':
         return role == 'daily'
     if name.startswith('ua_workflows/'):
         return name.endswith('.py') and not name.startswith(('ua_workflows/arrow2/', 'ua_workflows/video_enhancer/'))
@@ -125,13 +125,18 @@ def managed(role, name):
             or bool(re.fullmatch(r'scripts/replica_(pool_[a-z_]+|supervisor|cli)\.(py|sh)', name)))
 
 
-def project(role, original, base, current, promote):
+def project(role, original, base, current, promote, retain=()):
     """Freeze differences present at adoption. Explicitly promote a divergent path once."""
     names = {n for n in set(base) | set(original) | set(current) if managed(role, n)}
     require(set(promote) <= names, f'{role} 配置中包含非发布路径')
+    require(set(retain) <= names and not set(retain) & set(promote), f'{role} 保留路径配置无效')
     result = {}
     for n in sorted(names):
         value = current.get(n)
+        if n in retain:
+            if n in original:
+                result[role, n] = original[n]
+            continue
         if original.get(n) != base.get(n) and n not in promote:
             if n not in original:
                 continue  # Not installed for this role at adoption (e.g. weekly-only code).
@@ -173,7 +178,8 @@ class Sources:
         base, current = tree(cfg['base']), tree(commit)
         package = {}
         for role, settings in cfg['profiles'].items():
-            package.update(project(role, tree(settings['source']), base, current, settings['promote']))
+            package.update(project(role, tree(settings['source']), base, current,
+                                   settings['promote'], settings.get('retain', [])))
         return package
 
 
