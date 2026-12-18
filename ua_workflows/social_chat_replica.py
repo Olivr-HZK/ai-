@@ -806,7 +806,8 @@ class Runner:
                 self.submit_paused = True
             self.observe('upload_all')
 
-        result = upload_many(lambda: self.api, paths(), self.checkpoint, on_result=uploaded)
+        result = upload_many(lambda: self.api, paths(), self.checkpoint, on_result=uploaded,
+            product_for_path=lambda path: self.state.items[by_path[path]['record_id']].get('product', 'afizzy'))
         self.submit_paused = result['stopped'] or self.submit_paused
         return result
 

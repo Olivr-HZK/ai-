@@ -11,6 +11,7 @@ from ua_workflows.replica_cli import download_many
 from ua_workflows.replica_recovery import retry_delay
 from ua_workflows.replica_request_pool import record
 from ua_workflows.replica_studio_api import ReplicaError, digest, logo_review_fields, save_private, step_state
+from ua_workflows.replica_products import AFMUSE, afmuse_cta, afmuse_logo_result, prepare_afmuse_story, require_job_product
 from ua_workflows.replica_translation import (
     FULL_VIDEO_TRIM, VOICE_PARTS, translate_voice_many, translate_many, language_state,
     download_translations, video_duration,
@@ -83,6 +84,8 @@ class MainTranslationMixin:
         value=self.state.get(rid)
         if self.state.items[rid]['action']!='替换语言' or value.get('logo_prerequisite_complete') or value['stage']!='logo_ready':return
         job=self.api.job(value['job_id']);view=job.get('logo_replace_view') or {}
+        if self.state.items[rid].get('product') == AFMUSE:
+            afmuse_logo_result(job)
         if job.get('last_action')!='logo_replace' or step_state(job,'logo')!='ready' or not view.get('result_file'):
             raise ReplicaError('read_failed','Logo成品完成证据发生变化，未提交翻译')
         value.update(stage='analysis_ready',logo_prerequisite_complete=True,
@@ -96,6 +99,8 @@ class MainTranslationMixin:
         if self.now()<value.get('translation_input_check_after',0):return False
         try:
             job=self.api.job(value['job_id']);view=job.get('logo_replace_view') or {}
+            if item.get('product') == AFMUSE:
+                afmuse_logo_result(job)
             if (job.get('last_action') not in {'logo_replace', 'translate'} or step_state(job,'logo')!='ready'
                     or view.get('result_file')!=value['prerequisite_logo_result_file']):
                 raise ReplicaError('invalid_media','翻译前的Logo结果或路线已变化，未提交翻译')
@@ -135,6 +140,8 @@ class MainTranslationMixin:
             proof={'revision':job['revision'],'selected_video_file':source,'logo_result_file':view['result_file'],
                    'sha256':logo['sha256'],'size':logo['size'],'matches_logo':True,
                    'input':'original','trim':dict(trim),'duration_seconds':video_duration(receipt['path'])}
+            if item.get('product') == AFMUSE:
+                proof['afmuse_story_seconds'] = view['report']['finish']['story_s']
             value.update(translation_input_proof=proof,logo_intermediate=logo)
             value.pop('error',None);value.pop('translation_input_check_after',None);self.state.put(rid,value)
             return self._eligible(rid)
@@ -160,6 +167,8 @@ class MainTranslationMixin:
         if not self.uses_translation(value) or not (value.get('translation_input_proof') or {}).get('matches_logo'):
             return {'results':[{'id':job_id,'ok':False,'code':'invalid_translation','message':'必须先核验换Logo成品，再提交翻译'}]}
         job=self.api.job(job_id)
+        if item.get('product') == AFMUSE:
+            afmuse_logo_result(job)
         proof=value['translation_input_proof'];selected=job.get('source_file')
         if selected!=proof['selected_video_file'] or proof.get('input')!='original' or not proof.get('duration_seconds'):
             return {'results':[{'id':job_id,'ok':False,'code':'invalid_translation','message':'实际翻译输入与已核验Logo成品不匹配，未提交'}]}
@@ -180,6 +189,8 @@ class MainTranslationMixin:
             if value['stage'] not in {'logo_accepted','logo_submitting'}:
                 continue
             job=self.api.job(value['job_id'])
+            if item.get('product') == AFMUSE:
+                require_job_product(job, AFMUSE)
             parts, trim = self.translation_options_for(value)
             states={lang:language_state(job,lang,parts,input_mode='original',trim=trim)
                     for lang in item['languages']}
@@ -206,13 +217,17 @@ class MainTranslationMixin:
             if (len(mapping)==len(ready)==len(item['languages']) and set(mapping)==set(item['languages'])
                     and all(v.get('full_decode_passed') for v in ready)):
                 expected=(value.get('translation_input_proof') or {}).get('duration_seconds')
+                story_seconds = (value.get('translation_input_proof') or {}).get('afmuse_story_seconds')
                 durations={}
                 try:
                     if not expected:
                         raise ReplicaError('invalid_media','缺少完整翻译输入时长证据，未回填')
+                    if item.get('product') == AFMUSE and (not story_seconds or not 0 < story_seconds < expected):
+                        raise ReplicaError('invalid_media', '缺少 Afmuse 主体与片尾分界')
                     for lang in item['languages']:
                         actual=video_duration(mapping[lang]['path']);durations[lang]=actual
-                        if abs(actual-expected)>0.25:
+                        candidates = [expected, story_seconds] if item.get('product') == AFMUSE and story_seconds else [expected]
+                        if all(abs(actual - duration) > 0.25 for duration in candidates):
                             raise ReplicaError('translation_duration_mismatch',
                                 f'{lang}翻译成片{actual:.3f}秒与完整输入{expected:.3f}秒不符，未回填、不自动重做')
                 except ReplicaError as error:
@@ -221,7 +236,10 @@ class MainTranslationMixin:
                 outputs=[]
                 for lang in item['languages']:
                     receipt={k:mapping[lang][k] for k in ['path','name','size','sha256','full_decode_passed']}
-                    receipt.update(language=lang,duration_seconds=durations[lang],
+                    receipt['duration_seconds'] = durations[lang]
+                    if item.get('product') == AFMUSE:
+                        receipt.update(self._finish_afmuse_translation(rid, lang, receipt, durations[lang], story_seconds))
+                    receipt.update(language=lang,
                                    name=Path(item['source_name']).stem+'_translation_'+lang+Path(receipt['name']).suffix)
                     outputs.append(receipt)
                 value.update(stage='downloaded',outputs=outputs,delivery_kind='translation_multi')
@@ -238,6 +256,23 @@ class MainTranslationMixin:
                 if temporary:value['download_check_after']=self.now()+retry_delay(count,failure.get('retry_after'))
                 else:value['stage']='needs_review'
             self.state.put(rid,value)
+
+    def _finish_afmuse_translation(self, rid, lang, receipt, seconds, story_seconds):
+        from ua_workflows.replica_logo_workflow import PARTIAL_NAME, _compose
+
+        cta, _ = afmuse_cta(self.api, lang, self.state.root / 'cta')
+        root = self.state.root / 'results' / 'afmuse-translation' / rid
+        root.mkdir(parents=True, exist_ok=True)
+        output = root / f'{lang}.mp4'
+        with tempfile.TemporaryDirectory(dir=root) as folder:
+            work = Path(folder)
+            story = Path(receipt['path'])
+            if abs(seconds - story_seconds) > 0.25:
+                story = prepare_afmuse_story(story, story_seconds, work / 'story.mp4')
+            result = _compose(story, cta, None, work / 'result.mp4', add_corner=False)
+            (work / PARTIAL_NAME).replace(output)
+        return {'path': str(output), 'size': result['size'], 'sha256': result['sha256'],
+                'duration_seconds': result['duration_s'], 'full_decode_passed': True}
 
     def deliver_records(self, values):
         for value in values:

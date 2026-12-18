@@ -161,6 +161,7 @@ def find_uploaded_source(api, prior, claimed_ids, *, jobs=None):
     jobs = api.list_jobs() if jobs is None else jobs
     candidates = [job for job in jobs if job.get('source_name') == identity.get('name')
                   and job.get('id') not in claimed_ids and job.get('variant') == 1
+                  and job.get('product', 'afizzy') == identity.get('product', 'afizzy')
                   and job.get('source_kind', 'video') == 'video']
     proof = {'candidates': [job['id'] for job in candidates], 'verified': [], 'recovered_id': None}
     # Legacy intents without a submission window cannot safely claim a task by name.
@@ -176,6 +177,7 @@ def find_uploaded_source(api, prior, claimed_ids, *, jobs=None):
     for candidate in candidates:
         job = api.job(candidate['id'])
         if (job.get('source_name') != identity['name'] or not isinstance(job.get('created_at'), (int, float))
+                or job.get('product', 'afizzy') != identity.get('product', 'afizzy')
                 or not started - 30 <= job['created_at'] <= end + 30 or job.get('variant') != 1):
             continue
         if api.source_matches(job['id'], job.get('source_file'), identity['bytes'], identity['sha256']):

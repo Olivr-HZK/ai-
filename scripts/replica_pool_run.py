@@ -33,7 +33,10 @@ from ua_workflows.social_chat_mixed_delivery import upload  # noqa: E402
 from ua_workflows.replica_studio_api import BUSY as PLATFORM_BUSY, ReplicaAPI, ReplicaError, identifier, media_url, step_state  # noqa: E402
 from ua_workflows.replica_cli import Checkpoint  # noqa: E402
 from ua_workflows.replica_logo_workflow import _fetch_asset  # noqa: E402
-from ua_workflows.replica_translation import language_state, translate_many, translation_input  # noqa: E402
+from ua_workflows.replica_translation import language_state, translate_many, translation_input, video_duration  # noqa: E402
+from ua_workflows.replica_products import (  # noqa: E402
+    AFIZZY, AFMUSE, afmuse_cta, afmuse_logo_result, prepare_afmuse_story, product_value, require_job_product,
+)
 from ua_workflows.replica_pool_language_append import (  # noqa: E402
     advance as advance_language_append, requested_languages, source_signature as translation_source_signature,
     translation_attachments,
@@ -290,6 +293,7 @@ class Runner:
                  redo_unverified=False, recover_confirmed=False, claim_fd=None,
                  selective=False, test_record=None, reuse_evidence=None):
         self.auth_mode = auth_mode
+        self.product = AFIZZY
         self.selective = selective
         self.test_record = test_record
         self.pool_table = TEST_POOL if test_record else POOL
@@ -321,6 +325,8 @@ class Runner:
     def cli(self, *args, timeout=1800, checkpoint=None):
         if args[0] in {'upload', 'logo', 'portrait', 'swap'}:
             self.check_claim()
+        if self.product == AFMUSE and args[0] in {'upload', 'logo'}:
+            args = (*args, '--product', AFMUSE)
         mode = ['--auth-mode', self.auth_mode] if self.auth_mode else []
         path = str(checkpoint or self.ck.path)
         cmd = ['./scripts/replica-studio', *mode, '--checkpoint', path, *args]
@@ -431,6 +437,10 @@ class Runner:
         if not atts:
             raise RuntimeError('素材没有原附件')
         source = atts[0]
+        if self.product == AFMUSE:
+            if self.dry:
+                return {'path': None, 'job_id': None, 'story_end': None, 'reused': False}
+            return self.ensure_afmuse_master(self.download(source, self.source_path(source)))
         master_atts = src.get('复刻母版') or []
         job_id = text(src.get('母版任务ID'))
         story_end = src.get('剧情切点')
@@ -466,6 +476,66 @@ class Runner:
         self.cli('status', job, '--wait-for', 'analysis', '--timeout', '1500', '--interval', '6')
         master['job_id'] = job
         return job
+
+    def afmuse_master_checkpoint(self, source):
+        root = self.dir / 'afmuse-masters' / sha256_file(source)
+        return Checkpoint(root / 'checkpoint.json', self.auth['account_id'])
+
+    def translation_upload_matches(self, source, job):
+        ck = self.afmuse_master_checkpoint(source) if self.product == AFMUSE else self.ck
+        digest = sha256_file(source)
+        return any(item.get('stage') == 'uploaded' and item.get('ids') == [job]
+                   and (item.get('identity') or {}).get('sha256') == digest
+                   and (item.get('identity') or {}).get('product', AFIZZY) == self.product
+                   for item in ck.data.get('uploads', {}).values())
+
+    def ensure_afmuse_master(self, source):
+        checkpoint = self.afmuse_master_checkpoint(source)
+        root = checkpoint.path.parent
+        with self.video_lock('afmuse-master-' + root.name):
+            uploads = list(Checkpoint(checkpoint.path, checkpoint.account).data.get('uploads', {}).values())
+            if len(uploads) > 1:
+                raise MultiPersonUnsupported('Afmuse 母版存在多份原上传回执')
+            if uploads:
+                identity = uploads[0]['identity']
+                if identity.get('sha256') != root.name or identity.get('product') != AFMUSE:
+                    raise MultiPersonUnsupported('Afmuse 母版的原件绑定不符')
+                if uploads[0].get('stage') == 'uploaded':
+                    job, = uploads[0]['ids']
+                else:
+                    if self.delivery_only:
+                        raise MultiPersonUnsupported('守护续接不可重提 Afmuse 原件')
+                    source = Path(identity['path'])
+                    if not source.is_file() or sha256_file(source) != root.name:
+                        raise MultiPersonUnsupported('Afmuse 原上传待核对，缺少同字节原文件')
+                    job, = self.cli('upload', str(source), '--yes', checkpoint=checkpoint.path)['results'][0]['ids']
+            else:
+                if self.delivery_only:
+                    raise MultiPersonUnsupported('守护续接缺少 Afmuse 母版原上传回执')
+                job, = self.cli('upload', str(source.resolve()), '--yes', checkpoint=checkpoint.path)['results'][0]['ids']
+            observed = self.api.job(job)
+            require_job_product(observed, AFMUSE)
+            if (observed.get('logo_replace_view') or {}).get('state') != 'replaced':
+                prior = Checkpoint(checkpoint.path, checkpoint.account).get('logos', job)
+                if not prior:
+                    if self.delivery_only:
+                        raise MultiPersonUnsupported('守护续接缺少 Afmuse 换 Logo 回执')
+                    self.cli('status', job, '--wait-for', 'analysis', '--timeout', '1500', '--interval', '6')
+                    self.cli('logo', job, '--yes', checkpoint=checkpoint.path)
+                self.cli('status', job, '--wait-for', 'logo', '--timeout', '2400', '--interval', '10')
+            view = afmuse_logo_result(self.api.job(job))
+            got = self.cli('download', job, '--step', 'logo', '--output-dir', str(root), checkpoint=checkpoint.path)
+            output, = [Path(item['path']) for item in got['results'] if item.get('ok') and item['id'] == job]
+            return {'path': output, 'job_id': job, 'story_end': view['report']['finish']['story_s'],
+                    'reused': True}
+
+    def afmuse_story(self, master):
+        path = Path(master['path'])
+        output = path.parent / (path.stem + '-story.mp4')
+        with self.video_lock('afmuse-story-' + sha256_file(path)):
+            if not output.exists():
+                prepare_afmuse_story(path, master['story_end'], output)
+        return output
 
     def notify(self, fields, text, owner=False):
         """完成后私聊执行人；异常兜底发霍振堃。通知失败不影响业务结果。"""
@@ -803,6 +873,8 @@ class Runner:
         trim = {'remove_cta': True, 'remove_gameplay': False} if mode == 'original' else None
         self.refresh_translation_session()
         self.check_claim()
+        if self.product == AFMUSE:
+            require_job_product(self.translation_job(job_id), AFMUSE)
         result = translate_many(self.api, [job_id], self.ck, [lang], parts=('text', 'voice'),
                                 input_mode=mode, trim=trim)
         res = result['results'][0]
@@ -842,6 +914,7 @@ class Runner:
 
     def read_pool_translation(self, job_id, lang):
         job = self.translation_job(job_id)
+        require_job_product(job, self.product)
         if job.get('id') != job_id:
             raise MultiPersonUnsupported('译制任务身份不匹配')
         saved = self.ck.get('translations', job_id) or {}
@@ -882,6 +955,12 @@ class Runner:
         if len(ids) != 1:
             return None
         fields = self.record(MAIN, ids[0])
+        if product_value(row['fields']) == AFMUSE:
+            originals = fields.get('竞品素材（图片/视频/Playable）去除男频') or []
+            if len(originals) != 1:
+                return None
+            return {'record_id': ids[0], 'job_id': job, 'product': AFMUSE,
+                    'source': {key: originals[0].get(key) for key in ('file_token', 'name', 'size')}}
         if (text(fields.get('母版任务ID')) != job or text(fields.get('母版状态')) != '已换好'
                 or not fields.get('竞品素材（图片/视频/Playable）去除男频') or not fields.get('复刻母版')):
             return None
@@ -936,6 +1015,14 @@ class Runner:
                         self.put(self.pool_table, rid, {'执行说明': '译制视频已生成，片尾暂时无法下载，正在重试。'})
                     time.sleep(delay)
             self.swap_audit['stage'] = '翻译成品拼接'
+            if self.product == AFMUSE:
+                view = afmuse_logo_result(self.translation_job(job))
+                story_seconds = view['report']['finish']['story_s']
+                seconds = video_duration(story)
+                if abs(seconds - story_seconds) > .25:
+                    if abs(seconds - view['report']['finish']['duration_s']) > .25:
+                        raise ReplicaError('invalid_media', 'Afmuse 译制结果时长与原主体和片尾均无法匹配')
+                    story = prepare_afmuse_story(story, story_seconds, path.parent / f'{rid}-{lang}-afmuse.mp4')
             final = self.assemble(story, cta, tag or rid[-8:])
             progress.update(final={'path': str(final.resolve()), 'sha256': hashlib.sha256(final.read_bytes()).hexdigest()},
                             cta_language=cta_lang)
@@ -959,6 +1046,7 @@ class Runner:
         return path
 
     def bind_translation_row(self, row, status=None):
+        self.product = product_value(row['fields'])
         self.active_record = row['record_id']
         self.expected_signature = input_signature(row)
         self.claim_portraits = None
@@ -995,7 +1083,8 @@ class Runner:
             else:
                 if sha256_file(video) != digest:
                     raise ClaimChanged('译制原视频内容变化')
-                master = {'path': video, 'job_id': None}
+                master = (self.ensure_afmuse_master(video) if self.product == AFMUSE
+                          else {'path': video, 'job_id': None})
             job = self.ensure_job(master)
             master_binding = self.translation_link_binding(leader, job) if link else None
             if link and not master_binding:
@@ -1020,6 +1109,8 @@ class Runner:
                                 'signature': self.expected_signature, 'job_id': job, 'language': lang,
                                 'source_signature': translation_source_signature(row),
                                 'batch': True, 'linked_source': master_binding, 'source_sha256': digest}
+                    if self.product == AFMUSE:
+                        progress['product'] = AFMUSE
                     save_private(path, progress)
                     self.put(self.pool_table, row['record_id'],
                              {'复刻状态': '翻译中', '执行说明': '已领取，正在提交同一原视频的多语言译制。'})
@@ -1344,6 +1435,7 @@ class Runner:
                 self.adopted_job_id = job
                 self.check_claim()
             state = state if state is not None else self.api.job(job)
+            require_job_product(state, self.product)
             # A terminal task can still supply a role list. Stop for confirmation
             # before re-uploading this source or acting on an older billing receipt.
             if cast_row and state.get('cast_members') and (state.get('status') in {'error', 'interrupted'}
@@ -1617,6 +1709,8 @@ class Runner:
         return restored
 
     def cta_for(self, lang):
+        if self.product == AFMUSE:
+            return afmuse_cta(self.api, lang, self.dir / 'cta')
         rows = self.api.request('GET', '/api/assembly-assets')
         want = f'builtin_cta_{lang}_cta' if lang else 'builtin_cta_cta'
         asset = next((a for a in rows if a['id'] == want), None)
@@ -1692,6 +1786,8 @@ class Runner:
                                 params={'page_size': 500, 'user_id_type': 'open_id'}, json={}).get('items', [])
         for row in rows:
             other = row['fields']
+            if (other.get('产品') or AFIZZY) != self.product:
+                continue
             if has_role_selection(row):
                 continue
             if text(other.get('复刻状态')) != '已完成':
@@ -1788,8 +1884,14 @@ class Runner:
         if not self.delivery_only:
             clear_browser_auth_pause(self.dir)
         self.put(self.pool_table, rid, {'复刻状态': '换人中', '执行说明': '已领取，正在核对指定角色与原成品。'})
-        source = (self.download(videos[0], self.source_path(videos[0])) if videos else
-                  self.ensure_master(links[0])['path'])
+        if videos:
+            source = self.download(videos[0], self.source_path(videos[0]))
+            master = self.ensure_afmuse_master(source) if self.product == AFMUSE else None
+        else:
+            master = self.ensure_master(links[0])
+            source = master['path']
+        if self.product == AFMUSE:
+            source = self.afmuse_story(master)
         refs = [self.download(att, self.dir / 'portraits' /
                               hashlib.sha256(att['file_token'].encode()).hexdigest() / Path(att['name']).name)
                 for att in refs]
@@ -1854,7 +1956,8 @@ class Runner:
             return path
 
         def deliver_media(segments, windows, language, uploaded, directory):
-            tail, start = (source, windows[-1][1]) if videos else (self.cta_for(language)[0], 0)
+            tail, start = ((source, windows[-1][1]) if videos and self.product == AFIZZY
+                           else (self.cta_for(language)[0], 0))
             restore_music = uploaded['master_sha256'] != uploaded['sha256'] and not self.bgm_disabled
             final_path = directory / 'finished.mp4'
             with TemporaryDirectory(prefix='assemble-', dir=directory) as temporary:
@@ -1877,7 +1980,7 @@ class Runner:
                                        source=source, references=refs, prepare_audio=prepare_audio, review=review,
                                        prepare_references=prepare_references, deliver_media=deliver_media,
                                        check_claim=self.check_claim, languages=languages, adoption=self.reuse_evidence,
-                                       all_swap_api=all_swap_api,
+                                       all_swap_api=all_swap_api, **({'product': AFMUSE} if self.product == AFMUSE else {}),
                                        recovery_job=self.recovery_job if self.delivery_only else None)
         except CastInputNeeded as request:
             self.put(self.pool_table, rid, {CAST_FIELD: request.listing, '复刻状态': WAITING_FOR_CAST_INPUT,
@@ -1915,6 +2018,10 @@ class Runner:
         if not supported_row(row, self.selective):
             return
         rid, f = row['record_id'], row['fields']
+        try:
+            self.product = product_value(f)
+        except ReplicaError as error:
+            raise MultiPersonUnsupported(str(error)) from error
         name = text(f.get('需求名称'))
         kind = text(f.get('需求类型'))
         langs = [LANG[name] for name in target_languages(f) if name in LANG]
@@ -2005,6 +2112,8 @@ class Runner:
             source_video = (None if self.dry else
                             self.download(videos[0], self.source_path(videos[0])))
             master = {'path': source_video, 'job_id': None, 'story_end': None, 'reused': False}
+            if not self.dry and self.product == AFMUSE:
+                master = self.ensure_afmuse_master(source_video)
             plan['母版'] = '不适用（直接上传视频）'
         else:
             if not self.dry:
@@ -2036,12 +2145,17 @@ class Runner:
                 translation = {'record_id': rid, 'account_id': self.auth['account_id'], 'signature': input_signature(row),
                                'source_signature': translation_source_signature(row),
                                'job_id': job, 'language': lang}
+                if self.product == AFMUSE:
+                    translation['product'] = AFMUSE
                 if not direct:
                     translation['linked_source'] = self.translation_link_binding(row, job)
                 save_private(translation_path, translation)
                 self.finish_pool_translation(row, lang, translation_path, translation)
                 return
         elif kind == '替换人物':
+            if self.product == AFMUSE:
+                master = {**master, 'path': self.afmuse_story(master)}
+                tag += '-afmuse'
             portraits = [self.download(att, self.dir / 'portraits' /
                                       hashlib.sha256(att['file_token'].encode()).hexdigest()[:16] /
                                       Path(att['name']).name) for att in refs]
@@ -2079,7 +2193,7 @@ class Runner:
                 finals, notes = [], []
                 for code in dict.fromkeys(targets):
                     if code == base:
-                        if direct:
+                        if direct and self.product == AFIZZY:
                             out = self.assemble(seg, master['path'], f'{tag}-{code}', second_start=story_end)
                             notes.append(f'{code}（片段+原视频片尾）')
                         else:
@@ -2309,10 +2423,11 @@ def submit_translation_groups(runner, rows):
         if path.exists():
             if status in {'翻译中', '拼接中'}:
                 progress = json.loads(path.read_text())
+                product = progress.get('product', AFIZZY)
                 if progress.get('batch') and progress.get('source_sha256'):
-                    active_sources.add(('video', progress['source_sha256']))
+                    active_sources.add((product, 'video', progress['source_sha256']))
                 elif progress.get('batch') and progress.get('linked_source'):
-                    active_sources.add(('linked', progress['linked_source']['record_id']))
+                    active_sources.add((product, 'linked', progress['linked_source']['record_id']))
             continue
         if (text(fields.get('需求状态')) != '已验收' or status not in {'', '未启动', '继续执行'}
                 or fields.get('复刻结果')):
@@ -2326,6 +2441,10 @@ def submit_translation_groups(runner, rows):
     groups, sources = {}, {}
     for row, lang in pending:
         fields = row['fields']
+        try:
+            product = product_value(fields)
+        except ReplicaError:
+            continue
         attachments = fields.get('原视频') or []
         links = link_ids(fields.get('关联原素材'))
         if len(attachments) == 1:
@@ -2335,9 +2454,9 @@ def submit_translation_groups(runner, rows):
             except (OSError, requests.RequestException, ReplicaError, ValueError, KeyError) as error:
                 print('  暂未核对译制原视频', row['record_id'], type(error).__name__, flush=True)
                 continue
-            key, source = ('video', digest), (None, video, digest)
+            key, source = (product, 'video', digest), (None, video, digest)
         elif not attachments and len(links) == 1:
-            key, source = ('linked', links[0]), (links[0], None, None)
+            key, source = (product, 'linked', links[0]), (links[0], None, None)
         else:
             continue
         groups.setdefault(key, []).append((row, lang))
@@ -2381,9 +2500,9 @@ def run_language_append(runner, row, legacy_path, heartbeat):
     if fd is None:
         return True
     heartbeat('working')
-    runner.bind_translation_row(row)
     runner.swap_audit = {'record_id': rid, 'job_id': legacy['job_id']}
     try:
+        runner.bind_translation_row(row)
         advance_language_append(runner, row, legacy, path, LANG, text(row['fields'].get('需求名称')) or rid)
     except (ClaimReadFailed, ClaimChanged, MultiPersonUnsupported, ReplicaError, requests.RequestException,
             OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:

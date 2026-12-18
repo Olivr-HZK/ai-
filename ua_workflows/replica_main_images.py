@@ -19,7 +19,7 @@ from ua_workflows.social_chat_replica import source_identity, TERMINAL
 from ua_workflows.replica_recovery import UNKNOWN
 
 
-def plan_images(row, source_field):
+def plan_images(row, source_field, *, product='afizzy'):
     fields = row['fields']
     if fields.get('复刻需求类型') != '替换logo':
         raise DemandBlocked('图片当前仅支持替换logo，不提交图片翻译或人物替换')
@@ -44,14 +44,18 @@ def plan_images(row, source_field):
     if not isinstance(target, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', target):
         raise DemandBlocked('原素材目标日期缺失或不明确')
     try:
-        reference = image_identity(REFERENCE)
+        brand_reference = (Path(__file__).with_name('replica_assets') / 'afmuse-brand.png'
+                           if product == 'afmuse' else REFERENCE)
+        reference = image_identity(brand_reference)
     except ReplicaError as error:
         raise DemandBlocked('图片品牌参考图不可用，未提交生成：'+str(error)) from error
+    prompt = (PROMPT.replace('小写afizzy', 'Afmuse').replace('Afizzy', 'Afmuse').replace('afizzy', 'Afmuse')
+              if product == 'afmuse' else PROMPT)
     return {'record_id': row['record_id'], 'source_record_id': row['record_id'],
             'source_field_name': source_field, 'source': sources[0], 'sources': sources,
             'source_name': sources[0]['name'], 'target_date': target, 'media_type': '图片',
-            'action': '替换logo', 'engine': 'videolab', 'languages': [], 'brand': 'Afizzy',
-            'brand_reference': reference, 'image_prompt': PROMPT}
+            'action': '替换logo', 'engine': 'videolab', 'languages': [], 'brand': 'Afmuse' if product == 'afmuse' else 'Afizzy',
+            'brand_reference': reference, 'image_prompt': prompt}
 
 
 class DeferredReplica:

@@ -229,6 +229,20 @@ def test_watchers_with_unknowns_block_only_affected_release(monkeypatch):
         release.idle([release.SWAP, release.MAIN])
 
 
+def test_main_unknown_exception_requires_audited_byte_exact_parked_tasks(tmp_path):
+    (tmp_path / 'items').mkdir()
+    item = tmp_path / 'items/recKnown.json'
+    item.write_text('{"record_id":"recKnown","stage":"upload_unknown"}')
+    audit = {'checked_at': time.time(), 'records': {'recKnown': {
+        'sha256': release.sha(item.read_bytes()), 'stage': 'upload_unknown',
+        'http_status': 404, 'row_has_result': False, 'scope_account_verified': True}}}
+    progress = {'counts': {'upload_unknown': 1}}
+    release.verified_main_unknowns(tmp_path, progress, audit)
+    item.write_text(item.read_text() + '\n')
+    with pytest.raises(RuntimeError, match='可保留状态'):
+        release.verified_main_unknowns(tmp_path, progress, audit)
+
+
 def test_manual_pause_preserved(monkeypatch, tmp_path):
     worker = tmp_path/'pause-requested'
     worker.write_text('already paused')

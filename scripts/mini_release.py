@@ -104,6 +104,8 @@ def managed(role, name):
         return False
     if name == 'ua_workflows/replica_pool_language_append.py':
         return role == 'daily'
+    if name == 'ua_workflows/replica_assets/afmuse-brand.png':
+        return role == 'daily'
     if name.startswith('ua_workflows/'):
         return name.endswith('.py') and not name.startswith(('ua_workflows/arrow2/', 'ua_workflows/video_enhancer/'))
     if role == 'watcher':
@@ -296,7 +298,32 @@ def processes():
     return subprocess.check_output(['/bin/ps', '-axo', 'pid=,command='], text=True, timeout=15)
 
 
-def idle(labels):
+def verified_main_unknowns(runtime, progress, audit):
+    records = audit.get('records', {})
+    require(type(audit.get('checked_at')) in (int, float) and -5 <= time.time() - audit['checked_at'] < 3600,
+            '主表未知回执只读核对已过期')
+    actual = {}
+    for path in (runtime/'items').glob('*.json'):
+        content = path.read_bytes()
+        record = json.loads(content)
+        stage = record.get('stage')
+        if stage and stage.endswith('_unknown'):
+            require(path.stem == record.get('record_id'), '主表未知回执行标识不符')
+            actual[path.stem] = {'stage': stage, 'sha256': sha(content)}
+    require(records.keys() == actual.keys() and actual, '主表未知回执集合变化')
+    counts = progress['counts']
+    require(sum(n for stage, n in counts.items() if stage.endswith('_unknown')) == len(actual), '主表未知回执计数变化')
+    for rid, saved in actual.items():
+        proof = records[rid]
+        require(all(proof.get(k) == v for k, v in saved.items())
+                and proof.get('scope_account_verified') is True and proof.get('row_has_result') is False
+                and ((saved['stage']=='upload_unknown' and proof.get('http_status')==404)
+                     or (saved['stage']=='logo_unknown' and proof.get('running') is False
+                         and proof.get('has_result') is False and proof.get('remote') in {'analysis_review','error','interrupted'})),
+                '不能确认主表未知回执处于可保留状态 '+rid)
+
+
+def idle(labels, main_unknowns=None):
     now = datetime.now(ZoneInfo('Asia/Shanghai'))
     require(not (150 <= now.hour*60 + now.minute < (510 if now.weekday() == 0 else 390)),
             '临近日采集或周采集调度，请稍后发布')
@@ -323,8 +350,10 @@ def idle(labels):
         progress = read(runtime/'progress.json')
         require(progress.get('all_terminal') is True and not progress.get('reconciliation_pending'),
                 f'{label} 有在途任务或正在对账')
-        require(not any(n and stage.endswith('_unknown') for stage, n in progress['counts'].items()),
-                f'{label} 有未知回执，保留原任务，不重放')
+        if any(n and stage.endswith('_unknown') for stage, n in progress['counts'].items()):
+            require(label == MAIN and main_unknowns is not None,
+                    f'{label} 有未知回执，保留原任务，不重放')
+            verified_main_unknowns(runtime, progress, main_unknowns)
 
 
 def schedule_hashes():
@@ -344,14 +373,15 @@ def checkpoint_hashes(labels):
 
 
 class Mini:
-    def __init__(self, labels, token):
+    def __init__(self, labels, token, main_unknowns=None):
         self.labels, self.token = labels, token
+        self.main_unknowns = main_unknowns
 
     def marker(self, label):
         return WORKERS[label]/'pause-requested'
 
     def preflight(self):
-        idle(self.labels)
+        idle(self.labels, self.main_unknowns)
         for label in self.labels:
             require(launch_state(label) == 'running', f'服务未运行，保留原状态 {label}')
             plist = read_plist(label)
@@ -397,7 +427,7 @@ class Mini:
                 require(read(WORKERS[label]/'worker.json').get('phase') == 'paused',
                         f'{label} 未确认正常暂停')
             if label == SWAP:
-                idle(self.labels)
+                idle(self.labels, self.main_unknowns)
             if label == TRANSLATE:
                 require(not any('replica_pool_run.py' in line and 'replica-pool-translate' in line
                                 for line in processes().splitlines()), '翻译池开始处理新任务')
@@ -510,6 +540,8 @@ def transaction(store, roots, before, after, previous, target, controller, *, re
         job = {'id': controller.token, 'previous': previous, 'target': target,
                'paths': changes, 'phase': 'prepared', 'schedules': schedules(),
                'modes': backup(folder, roots, before, changes)}
+        if getattr(controller, 'main_unknowns', None):
+            save(folder/'main-unknowns-readback.json', controller.main_unknowns)
         save(folder/'intent.json', job)
 
     def phase(value):
@@ -591,7 +623,7 @@ def previous_state(source, record):
     return package
 
 
-def execute(action, source, work):
+def execute(action, source, work, main_unknowns=None):
     pending = STORE/'pending.json'
     current = STORE/'current.json'
     if action == 'recover':
@@ -600,7 +632,7 @@ def execute(action, source, work):
         old, new = job['previous'], job['target']
         a, b = previous_state(source, old), previous_state(source, new)
         labels = services(delta(a, b))
-        transaction(STORE, ROOTS, a, b, old, new, Mini(labels, job['id']), recover=True)
+        transaction(STORE, ROOTS, a, b, old, new, Mini(labels, job['id'], main_unknowns), recover=True)
         return {'status': 'recovered', 'commit': read(current)['commit']}
     require(not pending.exists(), '上次发布没有结束，请先执行 recover')
     tip = head(action == 'deploy')
@@ -636,7 +668,7 @@ def execute(action, source, work):
             result['warnings'] = warnings
         if changes:
             try:
-                Mini(labels, '').preflight()
+                Mini(labels, '', main_unknowns).preflight()
             except (RuntimeError, OSError, ValueError, KeyError) as error:
                 result['blocked'] = str(error)
         return result
@@ -646,13 +678,13 @@ def execute(action, source, work):
         for role, name in changes:
             require(path_for(ROOTS, (role, name)).parent.is_dir(),
                     f'目标目录尚未准备 {role}/{name}')
-        Mini(labels, '').preflight()
+        Mini(labels, '', main_unknowns).preflight()
     validate_candidate(source.export(commit), b, work)
     require(head(action == 'deploy') == tip, '验证时 main 发生变化')
     verify(ROOTS, a, keys)
     if action == 'check':
         if changes:
-            Mini(labels, '').preflight()
+            Mini(labels, '', main_unknowns).preflight()
         return {**result, 'status': 'checked'}
     token = uuid.uuid4().hex
     if not changes:
@@ -663,7 +695,7 @@ def execute(action, source, work):
         require(before == schedule_hashes(), '调度发生变化')
         save(STORE/(token+'.json'), {'commit': commit, 'source_files': len(b),
                                      'services': states, 'schedules': before, 'writes': 0})
-    transaction(STORE, ROOTS, a, b, old, target, Mini(labels, token))
+    transaction(STORE, ROOTS, a, b, old, target, Mini(labels, token, main_unknowns))
     return {**result, 'status': 'registered' if not changes else 'rolled_back' if action == 'rollback'
             else 'deployed', 'id': token, 'current': commit}
 
@@ -671,6 +703,7 @@ def execute(action, source, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('status', 'check', 'deploy', 'rollback', 'recover'))
+    parser.add_argument('--preserve-main-unknowns', type=Path, help='核验并保留主表已隔离的原未知回执')
     args = parser.parse_args()
     os.umask(0o077)
     require(socket.gethostname() == 'GGdeMac-mini.local' and REPO == HOME/'ua-dev' and
@@ -689,7 +722,8 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: sys.exit(1))
     with lock(STORE/'release.lock', create=True), tempfile.TemporaryDirectory(dir=STORE) as tmp:
-        print(json.dumps(execute(args.action, Sources(tmp), Path(tmp)), ensure_ascii=False, indent=2))
+        audit = read(args.preserve_main_unknowns) if args.preserve_main_unknowns else None
+        print(json.dumps(execute(args.action, Sources(tmp), Path(tmp), audit), ensure_ascii=False, indent=2))
 
 
 if __name__ == '__main__':

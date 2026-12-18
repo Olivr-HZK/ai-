@@ -5,7 +5,6 @@ from itertools import product
 
 from ua_workflows.replica_pool_languages import target_languages
 from ua_workflows.replica_pool_scheduler import input_signature
-from ua_workflows.replica_pool_state import sha256_file
 from ua_workflows.replica_studio_api import ReplicaError, identifier, save_private
 from ua_workflows.replica_translation import translate_many, translation_input
 
@@ -70,10 +69,7 @@ def check_source(runner, row, legacy):
         if len(attachments) != 1:
             raise ReplicaError('checkpoint_conflict', '原视频附件发生变化')
         source = runner.download(attachments[0], runner.source_path(attachments[0]))
-        digest = sha256_file(source)
-        uploads = runner.ck.data.get('uploads', {})
-        if not any(entry.get('stage') == 'uploaded' and entry.get('ids') == [job]
-                   and (entry.get('identity') or {}).get('sha256') == digest for entry in uploads.values()):
+        if not runner.translation_upload_matches(source, job):
             raise ReplicaError('checkpoint_conflict', '原视频与 Replica 上传回执无法匹配')
     elif not legacy.get('linked_source') or runner.translation_link_binding(row, job) != legacy['linked_source']:
         raise ReplicaError('checkpoint_conflict', '关联母版与原 Replica 任务无法匹配')

@@ -4,6 +4,7 @@ from pathlib import Path
 from ua_workflows.replica_logo_workflow import POLICY, finish_fixed_logo, fixed_submission_options, require_fixed_logo_tools
 from ua_workflows.replica_recovery import retry_delay
 from ua_workflows.replica_studio_api import FIXED_LOGO_OPTIONS, ReplicaAPI, ReplicaError
+from ua_workflows.replica_products import AFMUSE, afmuse_logo_options, afmuse_logo_result, require_job_product
 
 
 class MainFixedLogoMixin:
@@ -42,6 +43,19 @@ class MainFixedLogoMixin:
         return job
 
     def _submit_required_logo(self, rid, claimed):
+        if self.state.items[rid].get('product') == AFMUSE:
+            if self.now() < claimed.get('fixed_logo_check_after', 0):
+                return None
+            try:
+                job = self.api.job(claimed['job_id'])
+                require_job_product(job, AFMUSE)
+                options = afmuse_logo_options(self.api)
+            except ReplicaError as error:
+                self._record_fixed_logo_error(claimed, error, 'fixed_logo_check_after')
+                return None
+            if self.stop_requested() or not self._eligible(rid):
+                return None
+            return self.submit_all_logos([rid], options=options, expected_revision=job['revision'])
         if not self._uses_fixed_logo(rid):
             return super()._submit_required_logo(rid, claimed)
         if self.now() < claimed.get('fixed_logo_check_after', 0):
@@ -68,6 +82,15 @@ class MainFixedLogoMixin:
     def download_all(self, record_ids=None):
         for rid in record_ids or list(self.state.items):
             if not self._uses_fixed_logo(rid):
+                item = self.state.items[rid]
+                value = self.state.get(rid)
+                if (item.get('product') == AFMUSE and item['action'] == '替换logo'
+                        and value['stage'] == 'logo_ready'):
+                    try:
+                        afmuse_logo_result(self.api.job(value['job_id']))
+                    except ReplicaError as error:
+                        self._record_fixed_logo_error(value, error, 'download_check_after')
+                        continue
                 super().download_all([rid])
                 continue
             value = self.state.get(rid)

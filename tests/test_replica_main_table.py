@@ -236,6 +236,25 @@ class WeeklyListenerTests(MainFixture):
 
 
 class MainTests(MainFixture):
+    async def test_afmuse_product_is_frozen_at_admission_without_altering_afizzy_fingerprint(self):
+        entry = row()
+        old = main.input_fingerprint(entry)
+        entry['fields']['产品'] = 'afizzy'
+        self.assertEqual(main.input_fingerprint(entry), old)
+        self.assertNotIn('product', main.plan(entry))
+        entry['fields']['产品'] = 'afmuse'
+        afmuse = main.plan(entry)
+        self.assertEqual(afmuse['product'], 'afmuse')
+        self.assertEqual(afmuse['brand'], 'Afmuse')
+        self.assertNotEqual(afmuse['input_fingerprint'], old)
+        self.client.rows['recMain'] = entry
+        self.settings['video_logo_policy'] = main.FIXED_LOGO_POLICY
+        self.runner._admit()
+        self.assertEqual(self.state.items['recMain']['product'], 'afmuse')
+        self.assertNotIn('video_logo_policy', self.state.items['recMain'])
+        self.client.rows['recMain']['fields']['产品'] = 'afizzy'
+        self.assertFalse(self.runner._eligible('recMain'))
+
     def risk_schema(self):
         field = {'field_name': main.USAGE_RISK, 'field_id': 'field-risk', 'type': 3,
                  'property': {'options': [{'name': option} for option in LOGO_USAGE_RISKS]}}

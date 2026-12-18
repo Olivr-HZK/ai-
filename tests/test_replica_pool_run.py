@@ -36,6 +36,45 @@ def test_server_cast_order_does_not_shift_uploaded_images(runner):
     assert result == dict(zip([f'C{i}' for i in range(1, 6)], paths))
 
 
+def test_product_is_bound_to_pool_claim_and_afmuse_cta_cannot_fall_back_to_afizzy(runner):
+    from copy import deepcopy
+
+    row = {'record_id': 'recProduct', 'fields': {'需求类型': '替换人物', '需求状态': '已验收'}}
+    default = pool.input_signature(row)
+    row['fields']['产品'] = 'afizzy'
+    assert pool.input_signature(row) == default
+    row['fields']['产品'] = 'afmuse'
+    assert pool.input_signature(row) != default
+    assert pool.claimed_row(row, default, []) is None
+    runner.bind_translation_row(deepcopy(row))
+    runner.api.settings.return_value = {'product_settings': {'afmuse': {'assembly_defaults':
+        {'cta_clips': ['afizzy-japanese', 'afmuse-english']}}}}
+    runner.api.request.return_value = [
+        {'id': 'afizzy-japanese', 'product': 'afizzy', 'language': 'ja', 'available': True,
+         'category': 'cta', 'size_bytes': 4},
+        {'id': 'afmuse-english', 'product': 'afmuse', 'language': None, 'available': True,
+         'category': 'cta', 'size_bytes': 4},
+    ]
+    with patch('ua_workflows.replica_logo_workflow._fetch_asset') as fetch:
+        path, lang = runner.cta_for('ja')
+    assert lang == 'en' and path.name == 'afmuse-english.mp4'
+    assert fetch.call_args.args[2] == 'afmuse-english'
+
+
+def test_pool_never_batches_same_video_across_products(runner, tmp_path):
+    source = tmp_path / 'source.mp4'
+    source.write_bytes(b'same source video')
+    runner.download = Mock(return_value=source)
+    runner.submit_translation_group = Mock(return_value={'rec1', 'rec2'})
+    rows = [{'record_id': f'rec{i}', 'fields': {'需求类型': '替换语言', '需求状态': '已验收',
+             '复刻状态': '未启动', '目标语言（单选）': lang, '产品': product,
+             '原视频': [{'file_token': f'source-{i}', 'name': 'source.mp4'}]}}
+            for i, (lang, product) in enumerate([('日语', 'afmuse'), ('德语', ''), ('法语', 'afizzy')])]
+    assert pool.submit_translation_groups(runner, rows) == {'rec1', 'rec2'}
+    members = runner.submit_translation_group.call_args.args[0]
+    assert [row['record_id'] for row, _ in members] == ['rec1', 'rec2']
+
+
 def test_selective_c3_generation_resumes_from_the_same_receipt(runner, tmp_path):
     source = tmp_path / 'source.mp4'
     source.write_bytes(b'source')

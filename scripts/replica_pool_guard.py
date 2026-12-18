@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+from ua_workflows.replica_products import product_value
 import plistlib
 import re
 import shutil
@@ -168,6 +169,7 @@ def new_runner(root, reader, api, auth, auth_mode, row, fd):
     runner = pool.Runner(root, reader.feishu, api, auth, dry=False, auth_mode=auth_mode,
                          recover_confirmed=True, claim_fd=fd, selective=pool.has_role_selection(row))
     runner.delivery_only = True
+    runner.product = product_value(row['fields'])
     runner.expected_signature = pool.input_signature(row)
     return runner
 
@@ -223,10 +225,7 @@ def recover_translation(root, runner, row):
     videos = fields.get('原视频') or []
     if len(videos) == 1:
         video = runner.download(videos[0], runner.source_path(videos[0]))
-        digest = pool.sha256_file(video)
-        if not any(item.get('stage') == 'uploaded' and item.get('ids') == [job]
-                   and (item.get('identity') or {}).get('sha256') == digest
-                   for item in runner.ck.data.get('uploads', {}).values()):
+        if not runner.translation_upload_matches(video, job):
             raise pool.MultiPersonUnsupported('译制任务与原附件的上传回执未匹配')
     elif not original.get('linked_source') or runner.translation_link_binding(row, job) != original['linked_source']:
         raise pool.MultiPersonUnsupported('关联素材缺少与原译制任务绑定的母版证据')

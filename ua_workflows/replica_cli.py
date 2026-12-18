@@ -81,7 +81,7 @@ def selected_ids(values):
     return list(dict.fromkeys(identifier(value) for value in values))
 
 
-def upload_many(factory, paths, checkpoint, *, on_result=None):
+def upload_many(factory, paths, checkpoint, *, on_result=None, product_for_path=None):
     """Submit the whole selection serially; analysis concurrency belongs to Replica.
 
     Consume paths lazily so the record workflow can fetch a missing source just
@@ -110,6 +110,9 @@ def upload_many(factory, paths, checkpoint, *, on_result=None):
             raise ReplicaError('invalid_source', 'Source must be an existing MP4/MOV/WebM/MKV video of at most 100 MiB')
         identity = {'path': value, 'name': path.name, 'bytes': path.stat().st_size, 'sha256': digest(path),
                     'variants': 1, 'character': '', 'auto_analyze': True}
+        product = product_for_path(value) if product_for_path else 'afizzy'
+        if product != 'afizzy':
+            identity['product'] = product
         key = hashlib.sha256(value.encode()).hexdigest()
         old = checkpoint.get('uploads', key)
         if old and old.get('identity') != identity:
@@ -157,7 +160,11 @@ def upload_many(factory, paths, checkpoint, *, on_result=None):
                 stopped = True
                 raise
             try:
-                result = api.upload(path, record['request_id'])
+                if product == 'afizzy':
+                    result = api.upload(path, record['request_id'])
+                else:
+                    from ua_workflows.replica_products import upload_for_product
+                    result = upload_for_product(api, path, record['request_id'], product)
             except ReplicaError as error:
                 connect_retry = error.code == 'upload_connect_timeout' and record['attempts'] == 1
                 safe_retry = error.request_not_applied and (
@@ -405,6 +412,7 @@ def parser():
     sub.add_parser('logout', help='仅删除本机设备令牌；服务端撤销请到工作台 /cli 页面')
     upload = sub.add_parser('upload', help='单线程连续提交全部文件，每文件1组、自动分析，由服务端排队处理')
     upload.add_argument('files', nargs='+', type=Path)
+    upload.add_argument('--product', choices=['afizzy', 'afmuse'], default='afizzy')
     upload.add_argument('--yes', action='store_true', help='设备授权模式下确认提交付费自动分析')
     uploaded = sub.add_parser('upload-status', help='只读核对原上传标识；404不代表未发生')
     uploaded.add_argument('request_id')
@@ -423,6 +431,7 @@ def parser():
     status.add_argument('--analysis', action='store_true', help='包含文档公开的分析视图')
     logo = sub.add_parser('logo', help='换 Logo；replace 固定使用粉色 A，并交付拼接 CTA 后的成片')
     logo.add_argument('ids', nargs='+')
+    logo.add_argument('--product', choices=['afizzy', 'afmuse'], default='afizzy')
     logo.add_argument('--mode', choices=['smart', 'auto', 'replace'], default='smart', help='replace 固定使用粉色 A，并拼接同语言 CTA')
     logo.add_argument('--remove-brand-cta', action='store_true', help='去掉品牌片头和 CTA')
     logo.add_argument('--remove-gameplay', action='store_true', help='去掉独立玩法')
@@ -488,6 +497,8 @@ def parser():
 
 def execute(args, factory=None):
     fixed_logo = args.command == 'logo' and args.mode == 'replace'
+    if fixed_logo and getattr(args, 'product', 'afizzy') != 'afizzy':
+        raise ReplicaError('unsupported_action', 'Afmuse 使用按产品绑定的智能换Logo')
     if fixed_logo and (args.auth_mode == 'browser' or args.session_file):
         raise ReplicaError('unsupported_action', 'Fixed Logo with CTA requires the device-authorized CLI')
     auth_mode = args.auth_mode or ('device' if fixed_logo else None)
@@ -578,9 +589,16 @@ def execute(args, factory=None):
     with operation_lock(args.checkpoint):
         checkpoint = Checkpoint(args.checkpoint, auth['account_id'])
         if args.command == 'upload':
-            return upload_many(factory, args.files, checkpoint)
+            return upload_many(factory, args.files, checkpoint,
+                               product_for_path=lambda _: getattr(args, 'product', 'afizzy'))
         if args.command == 'logo':
-            options = api.smart_options()
+            if getattr(args, 'product', 'afizzy') == 'afmuse':
+                from ua_workflows.replica_products import afmuse_logo_options, require_job_product
+                for jid in args.ids:
+                    require_job_product(api.job(jid), 'afmuse')
+                options = afmuse_logo_options(api)
+            else:
+                options = api.smart_options()
             options['logo_mode'] = args.mode
             if args.remove_brand_cta:
                 options['remove_cta'] = True

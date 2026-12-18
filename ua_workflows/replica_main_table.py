@@ -18,6 +18,7 @@ from ua_workflows.replica_main_translation import MainTranslationMixin
 from ua_workflows.replica_main_images import MainImagesMixin, plan_images
 from ua_workflows.replica_main_fixed_logo import MainFixedLogoMixin
 from ua_workflows.replica_logo_workflow import POLICY as FIXED_LOGO_POLICY
+from ua_workflows.replica_products import AFMUSE, PRODUCT_FIELD, afmuse_logo_result, product_value
 from ua_workflows.replica_studio_api import LOGO_USAGE_RISKS, ReplicaError, logo_review_fields, logo_usage_risk, save_private
 from ua_workflows.social_chat_media_orientation import POLICY
 from ua_workflows.social_chat_replica import APP, TABLE, State, ReplicaFeishu, source_identity, TERMINAL
@@ -63,7 +64,11 @@ def request_fields(f, rid):
 
 
 def input_fingerprint(row):
-    return fingerprint(request_fields(row['fields'], row['record_id']))
+    fields = request_fields(row['fields'], row['record_id'])
+    value = row['fields'].get(PRODUCT_FIELD)
+    if value not in (None, '', 'afizzy'):
+        fields['目标品牌'] = value
+    return fingerprint(fields)
 
 
 def plan(row, *, existing_logo=False, week=None):
@@ -74,6 +79,10 @@ def plan(row, *, existing_logo=False, week=None):
     if f.get(RESULT) and not (existing_logo and action == '替换语言'):
         raise DemandBlocked('本行已有复刻附件，保留现有结果，不自动覆盖或重复提交')
     fields = request_fields(f, rid)
+    try:
+        product = product_value(f)
+    except ReplicaError as error:
+        raise DemandBlocked(str(error)) from error
     fields['需求类型'] = action
     languages = fields['目标语言']
     if action == '替换语言':
@@ -85,13 +94,15 @@ def plan(row, *, existing_logo=False, week=None):
                              or (f.get('素材类型') == '图片' and week.get('image_logo_enabled') is not True)):
         raise DemandBlocked('该需求不在周表已核准能力内')
     if f.get('素材类型') == '图片':
-        value = plan_images({**row, 'fields': {**f, TYPE: action}}, SOURCE)
+        value = plan_images({**row, 'fields': {**f, TYPE: action}}, SOURCE, product=product)
     else:
         value = plan_request({'record_id': rid, 'fields': fields}, row, allow_missing_date=week is None, **({'source_field': SOURCE} if week is not None else {}))
     if action == '替换语言':
         value['languages'] = list(dict.fromkeys(LANGUAGES[x] for x in languages))
         value['pipeline'] = ['logo', 'translation']
     value['input_fingerprint'] = input_fingerprint(row)
+    if product == AFMUSE:
+        value.update(product=AFMUSE, brand='Afmuse')
     value.pop('projection', None)
     return value
 
@@ -359,7 +370,7 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
                     item.update(execution_id=str(uuid.uuid4()), requested_at=self.now(), trigger_mode='request_type')
                     if item['action'] == '替换语言' and item.get('engine') != 'videolab':
                         item['translation_policy'] = 'legacy-voice' if table else 'text-voice-remove-cta-v1'
-                    if (item['action'] == '替换logo' and item.get('engine') != 'videolab'
+                    if (item['action'] == '替换logo' and item.get('product') != AFMUSE and item.get('engine') != 'videolab'
                             and self.settings.get('video_logo_policy') == FIXED_LOGO_POLICY):
                         item['video_logo_policy'] = FIXED_LOGO_POLICY
                     save_private(path, item)
@@ -403,6 +414,13 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
             view = job.get('logo_replace_view') or {}
             if step_state(job, 'logo') != 'ready' or not view.get('result_file'):
                 return
+            if item.get('product') == AFMUSE:
+                try:
+                    afmuse_logo_result(job)
+                except ReplicaError as error:
+                    raise DemandBlocked(str(error)) from error
+            elif job.get('product') == AFMUSE:
+                raise DemandBlocked('原成品属于 afmuse，请核对本行产品后继续')
             reused = (old or {}).get('weekly_logo_receipt') or {}
             if (job.get('source_name') and job['source_name'] != item['source_name']
                     and reused.get('job_id') != job_id):

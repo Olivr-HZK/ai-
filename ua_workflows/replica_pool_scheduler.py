@@ -48,6 +48,8 @@ def eligible(row, selective=False):
 def input_signature(row):
     f = row['fields']
     values = {k: f.get(k) for k in ('需求类型', '关联原素材', '目标语言', '目标语言（单选）', '换人角色')}
+    if f.get('产品') not in (None, '', 'afizzy'):
+        values['产品'] = f['产品']
     if has_role_selection(row):
         selected = f[ROLE_SELECTION_FIELD]
         values[ROLE_SELECTION_FIELD] = (sorted(selected) if isinstance(selected, list)

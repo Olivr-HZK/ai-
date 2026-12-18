@@ -7,6 +7,7 @@ import time
 from urllib.parse import quote
 
 from ua_workflows.replica_cli import Checkpoint, upload_many
+from ua_workflows.replica_products import require_job_product
 from ua_workflows.replica_pool_state import sha256_file
 from ua_workflows.replica_portraits import replace_portrait
 from ua_workflows.replica_role_selection import bind_reference_order
@@ -108,12 +109,14 @@ def download_segments(api, job_id, segments, directory, check_claim):
 
 def run_selective_swap(api, auth, checkpoint, source_checkpoint, *, selected, source, references,
                        prepare_audio, review, prepare_references, deliver_media, check_claim,
-                       languages, adoption=None, all_swap_api=None, recovery_job=None):
+                       languages, adoption=None, all_swap_api=None, recovery_job=None, product='afizzy'):
     """Return the final receipt, or let the review callback pause before submission."""
     directory = checkpoint.path.parent / checkpoint.path.stem
     directory.mkdir(parents=True, exist_ok=True)
     source_sha = sha256_file(source)
     if adoption:
+        if product != 'afizzy':
+            raise ValueError('旧指定换人验收成品未绑定 Afmuse')
         if languages:
             raise ValueError('已有验收成品仅可用于原语言换人。')
         references_by_role = bind_reference_order(selected, selected, references)
@@ -144,12 +147,14 @@ def run_selective_swap(api, auth, checkpoint, source_checkpoint, *, selected, so
             raise ValueError('守护续接缺少已确认的上传或换人回执。')
         job_id = recovery_job
     else:
-        result = upload_many(lambda: api, [str(uploaded)], source_checkpoint)['results'][0]
+        result = upload_many(lambda: api, [str(uploaded)], source_checkpoint,
+                             product_for_path=lambda _: product)['results'][0]
         if not result.get('ok') or len(result.get('ids') or []) != 1:
             raise ReplicaError(result.get('code') or 'result_unknown', '指定换人的原视频上传回执尚未确认。')
         job_id = result['ids'][0]
     job = wait_for_job(api, job_id, check_claim, lambda job: (job.get('step_states') or {}).get('analysis') == 'done',
                        '原任务正在分析，稍后可沿当前回执继续。', 1500)
+    require_job_product(job, product)
     roles = [item['source_id'] for item in job.get('cast_members') or []]
     language = (job.get('translation') or {}).get('source_language')
     if languages and (not language or any(item != language for item in languages)):
