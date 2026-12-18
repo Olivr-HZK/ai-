@@ -1,3 +1,4 @@
+import json
 """Exercise the actual publisher on isolated paths. Never contact launchd or the network."""
 from contextlib import nullcontext
 from pathlib import Path
@@ -240,6 +241,13 @@ def test_main_unknown_exception_requires_audited_byte_exact_parked_tasks(tmp_pat
     progress = {'counts': {'upload_unknown': 1}}
     release.verified_main_unknowns(tmp_path, progress, audit)
     item.write_text(item.read_text() + '\n')
+    with pytest.raises(RuntimeError, match='可保留状态'):
+        release.verified_main_unknowns(tmp_path, progress, audit)
+    stable = release.read(item)
+    audit['records']['recKnown']['identity_sha256'] = release.sha(json.dumps(stable, sort_keys=True).encode())
+    release.save(item, {**stable, 'upload_check_after': time.time()})
+    release.verified_main_unknowns(tmp_path, progress, audit)
+    release.save(item, {**stable, 'request_id': 'different-request'})
     with pytest.raises(RuntimeError, match='可保留状态'):
         release.verified_main_unknowns(tmp_path, progress, audit)
 

@@ -315,13 +315,18 @@ def verified_main_unknowns(runtime, progress, audit):
         stage = record.get('stage')
         if stage and stage.endswith('_unknown'):
             require(path.stem == record.get('record_id'), '主表未知回执行标识不符')
-            actual[path.stem] = {'stage': stage, 'sha256': sha(content)}
+            stable = {key: value for key, value in record.items()
+                      if key not in {'upload_check_after', 'logo_check_after'}}
+            actual[path.stem] = {'stage': stage, 'sha256': sha(content),
+                                 'identity_sha256': sha(json.dumps(stable, sort_keys=True).encode())}
     require(records.keys() == actual.keys(), '主表未知回执集合变化')
     counts = progress['counts']
     require(sum(n for stage, n in counts.items() if stage.endswith('_unknown')) == len(actual), '主表未知回执计数变化')
     for rid, saved in actual.items():
         proof = records[rid]
-        require(all(proof.get(k) == v for k, v in saved.items())
+        require(proof.get('stage') == saved['stage']
+                and (proof.get('sha256') == saved['sha256']
+                     or proof.get('identity_sha256') == saved['identity_sha256'])
                 and proof.get('scope_account_verified') is True and proof.get('row_has_result') is False
                 and ((saved['stage']=='upload_unknown' and proof.get('http_status')==404)
                      or (saved['stage']=='logo_unknown' and proof.get('running') is False
