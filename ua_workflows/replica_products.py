@@ -10,6 +10,10 @@ AFMUSE = 'afmuse'
 PRODUCTS = (AFIZZY, AFMUSE)
 
 
+def has_selected_product(fields):
+    return fields.get(PRODUCT_FIELD) in PRODUCTS
+
+
 def product_value(fields):
     value = fields.get(PRODUCT_FIELD)
     if value in (None, '', AFIZZY):

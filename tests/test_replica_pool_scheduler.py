@@ -73,6 +73,16 @@ def tick(scheduler, count=3):
     for _ in range(count): scheduler.tick()
 
 
+def test_mandatory_product_leaves_approved_rows_idle_until_selected(setup):
+    scheduler, rows, launched, *_ = setup
+    scheduler.require_product = True
+    tick(scheduler)
+    assert launched == [] and scheduler.ready == {}
+    rows[0]['fields']['产品'] = 'afmuse'
+    tick(scheduler)
+    assert [row['record_id'] for row, _ in launched] == ['a1']
+
+
 def test_v2_reservation_survives_worker_exit_and_blocks_only_the_same_source(setup):
     scheduler, _, launched, *_ = setup
     same_source, other_source = 'a' * 64, 'b' * 64
@@ -430,10 +440,10 @@ def test_service_cleanup_does_not_match_translation_worker():
     assert not re.search(pattern, 'python scripts/replica_pool_run.py --auth-mode device --run-dir data/replica-pool-translate --types 替换语言')
 
 
-@pytest.mark.parametrize('change', ['none', 'inputs', 'source', 'frozen_refs'])
+@pytest.mark.parametrize('change', ['none', 'inputs', 'source', 'frozen_refs', 'clear_product'])
 def test_real_worker_entry_checks_admission_and_uses_its_own_checkpoint(tmp_path, change):
     import argparse
-    record = row('recWorker')
+    record = row('recWorker', 产品='afizzy')
     source = tmp_path / 'source.mp4'; source.write_bytes(b'prepared source')
     key = hashlib.sha256(source.read_bytes()).hexdigest()
     result_path = tmp_path / 'worker-result.json'
@@ -459,6 +469,7 @@ def test_real_worker_entry_checks_admission_and_uses_its_own_checkpoint(tmp_path
         seen.append(current['record_id'])
         return 'finished'
     if change in {'inputs', 'frozen_refs'}: record['fields']['人物参考图'][0]['file_token'] = 'changed'
+    if change == 'clear_product': record['fields'].pop('产品')
     if change == 'source': source.write_bytes(b'changed source')
     with patch.object(pool, 'scheduler_account', return_value=(Mock(), {'account_id': 'offline'})), \
          patch.object(pool, 'Feishu'), patch.object(pool, 'pool_rows', return_value=[record]), \
@@ -472,7 +483,9 @@ def test_real_worker_entry_checks_admission_and_uses_its_own_checkpoint(tmp_path
     assert seen == (['recWorker'] if change in {'none', 'frozen_refs'} else [])
     assert not held(record_lock_path(tmp_path, 'recWorker'))
     assert not held(group_lock_path(tmp_path, key))
-    assert json.loads(result_path.read_text())['phase'] == {'source': 'uncertain', 'inputs': 'superseded', 'none': 'finished', 'frozen_refs': 'finished'}[change]
+    assert json.loads(result_path.read_text())['phase'] == {
+        'source': 'uncertain', 'inputs': 'superseded', 'none': 'finished',
+        'frozen_refs': 'finished', 'clear_product': 'superseded'}[change]
 
 
 def test_parallel_workers_only_read_existing_account_pin(tmp_path):

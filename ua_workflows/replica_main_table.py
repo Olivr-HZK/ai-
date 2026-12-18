@@ -18,7 +18,7 @@ from ua_workflows.replica_main_translation import MainTranslationMixin
 from ua_workflows.replica_main_images import MainImagesMixin, plan_images
 from ua_workflows.replica_main_fixed_logo import MainFixedLogoMixin
 from ua_workflows.replica_logo_workflow import POLICY as FIXED_LOGO_POLICY
-from ua_workflows.replica_products import AFMUSE, PRODUCT_FIELD, afmuse_logo_result, product_value
+from ua_workflows.replica_products import AFMUSE, PRODUCT_FIELD, afmuse_logo_result, has_selected_product, product_value
 from ua_workflows.replica_studio_api import LOGO_USAGE_RISKS, ReplicaError, logo_review_fields, logo_usage_risk, save_private
 from ua_workflows.social_chat_media_orientation import POLICY
 from ua_workflows.social_chat_replica import APP, TABLE, State, ReplicaFeishu, source_identity, TERMINAL
@@ -225,10 +225,13 @@ class MainState(PoolState):
 
 
 class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, RequestRunner):
-    def __init__(self, state, settings, *args, feishu=None, **kwargs):
+    require_product = False
+
+    def __init__(self, state, settings, *args, feishu=None, require_product=False, **kwargs):
         owned = feishu is None
         self.table_id = settings.get('table_id', TABLE)
         self.weekly_table = weekly_context(settings)
+        self.require_product = require_product
         if self.weekly_table and kwargs.get('api_factory') is None:
             from .replica_studio_api import ReplicaAPI
             def weekly_api():
@@ -327,6 +330,8 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
                     continue
             row = record(self.feishu, self.route, rid)
             f = row['fields']
+            if self.require_product and not has_selected_product(f):
+                continue
             delivery = weekly_module().delivered_source(row, table, SOURCE) if table else None
             if table and not delivery:
                 continue
@@ -391,7 +396,8 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
                 current = self._write_fields(rid, {EXECUTION: item['execution_id'], PROGRESS: progress, MESSAGE: message})
                 cf = current['fields']
                 if (request_action(cf.get(TYPE)) != item['action'] or cf.get(EXECUTION) != item['execution_id']
-                        or input_fingerprint(current) != item['input_fingerprint'] or cf.get(RESULT)):
+                        or input_fingerprint(current) != item['input_fingerprint'] or cf.get(RESULT)
+                        or (self.require_product and not has_selected_product(cf))):
                     raise DemandBlocked('领取期间本行需求、参数或结果已变化，未提交')
                 with self._guard:
                     self.state.add(item)
@@ -401,6 +407,8 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
     def _admit_existing_logo(self, row):
         from ua_workflows.replica_studio_api import step_state
         rid, fields = row['record_id'], row['fields']
+        if self.require_product and not has_selected_product(fields):
+            return
         try:
             table = getattr(self, 'weekly_table', None)
             item = plan(row, existing_logo=True, week=self.settings if table else None)
@@ -477,7 +485,8 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
                                                 MESSAGE: '已检测到Logo成品，等待核验并翻译口播'})
             if (input_fingerprint(current) != item['input_fingerprint']
                     or current['fields'].get(EXECUTION) != item['execution_id']
-                    or [source_identity(v) for v in current['fields'].get(RESULT, [])] != attachments):
+                    or [source_identity(v) for v in current['fields'].get(RESULT, [])] != attachments
+                    or (self.require_product and not has_selected_product(current['fields']))):
                 raise DemandBlocked('领取时需求或附件发生变化')
             with self._guard:
                 if self.record_available(rid):
@@ -490,6 +499,8 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
         item = self.state.items[rid]
         row = record(self.feishu, self.route, rid)
         f = row['fields']; files = f.get(SOURCE) or []
+        if self.require_product and not has_selected_product(f):
+            return False
         try:
             sources = [source_identity(x) for x in files]
         except (KeyError,TypeError):
@@ -641,7 +652,8 @@ def main(argv=None):
     save_private(args.run_dir / 'worker.json', worker)
     try:
         (args.run_dir / 'pause-requested').unlink(missing_ok=True)
-        runner = MainRunner(MainState(args.run_dir, settings), settings, poll_interval=args.poll_interval)
+        runner = MainRunner(MainState(args.run_dir, settings), settings, poll_interval=args.poll_interval,
+                            require_product=not table and settings['table_id'] == TABLE)
         # The control lane admits new requests before its normal progress sync.
         # Slow historical progress writes must not block watcher startup.
         worker['phase'] = 'watching_main_table'; save_private(args.run_dir / 'worker.json', worker)

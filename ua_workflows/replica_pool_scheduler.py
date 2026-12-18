@@ -11,6 +11,7 @@ import uuid
 from ua_workflows.replica_studio_api import save_private
 from ua_workflows.replica_pool_state import v2_source_reserved
 from ua_workflows.replica_role_selection import ROLE_SELECTION_FIELD
+from ua_workflows.replica_products import has_selected_product
 
 BUSY = {'换人中', '翻译中', '拼接中', '换Logo中'}
 WAITING_FOR_CAST_INPUT = '待用户输入'
@@ -112,7 +113,7 @@ def finished_phase(path):
 
 
 class PoolScheduler:
-    def __init__(self, root, scan, prepare, launch, *, max_workers=3, clock=time.time, preparers=None, review_change=None, report_unowned=None, report_wait=None, can_launch=None, selective=False):
+    def __init__(self, root, scan, prepare, launch, *, max_workers=3, clock=time.time, preparers=None, review_change=None, report_unowned=None, report_wait=None, can_launch=None, selective=False, require_product=False):
         if not 1 <= max_workers <= 8:
             raise ValueError('parallel workers must be between 1 and 8')
         self.root = Path(root)
@@ -125,6 +126,7 @@ class PoolScheduler:
         self.can_launch = can_launch
         self.limit, self.clock = max_workers, clock
         self.selective = selective
+        self.require_product = require_product
         self.jobs = {p.stem: json.loads(p.read_text()) for p in (self.folder / 'records').glob('*.json')}
         self.processes, self.preparing, self.ready = {}, {}, {}
         self.preparers = preparers or ThreadPoolExecutor(max_workers=2, thread_name_prefix='pool-source')
@@ -188,7 +190,8 @@ class PoolScheduler:
         paused_launch = {}
         ordered_rows = sorted(rows.items(), key=lambda item: item[0] not in reserved.values())
         for rid, row in ordered_rows:
-            if not supported_row(row, self.selective):
+            if (not supported_row(row, self.selective)
+                    or (self.require_product and not has_selected_product(row['fields']))):
                 self.ready.pop(rid, None)
                 continue
             job = self.jobs.get(rid, {})

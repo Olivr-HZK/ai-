@@ -4,7 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
-from ua_workflows.replica_products import product_value
+from ua_workflows.replica_products import has_selected_product, product_value
 import plistlib
 import re
 import shutil
@@ -241,8 +241,9 @@ def recover_translation(root, runner, row):
 
 
 class Guard:
-    def __init__(self, data, apply, *, now=None):
+    def __init__(self, data, apply, *, now=None, require_product=False):
         self.data, self.apply = data, apply
+        self.require_product = require_product
         self.now = time.time() if now is None else now
         self.path = data / 'replica-pool-guard' / 'status.json'
         self.previous = read_json(self.path)
@@ -355,6 +356,8 @@ class Guard:
             try:
                 blocked = self.inspect_delivery(reader, root, identifier(rid), row, can_write)
                 fields = row['fields']
+                if self.require_product and not has_selected_product(fields):
+                    continue
                 status = pool.text(fields.get('复刻状态'))
                 if pool.uses_v2(row) or pool.text(fields.get('需求状态')) != '已验收':
                     continue
@@ -386,6 +389,7 @@ class Guard:
                 try:
                     api, auth = authorization
                     runner = new_runner(root, reader, api, auth, mode, row, fd)
+                    runner.require_product = self.require_product
                     previous = self.retries.get(key) or {}
                     if previous.get('manual') or previous.get('count', 0) >= len(RETRY_DELAYS):
                         self.alert(f'{name}:{rid}:manual', '守护续接需要人工核对原任务', code=previous.get('code'))
@@ -490,7 +494,7 @@ def main():
     if fd is None:
         return
     try:
-        guard = Guard(args.data, True)
+        guard = Guard(args.data, True, require_product=True)
         result = guard.tick()
         for key, item in result['alerts'].items():
             if key not in guard.previous.get('alerts', {}):

@@ -35,7 +35,8 @@ from ua_workflows.replica_cli import Checkpoint  # noqa: E402
 from ua_workflows.replica_logo_workflow import _fetch_asset  # noqa: E402
 from ua_workflows.replica_translation import language_state, translate_many, translation_input, video_duration  # noqa: E402
 from ua_workflows.replica_products import (  # noqa: E402
-    AFIZZY, AFMUSE, afmuse_cta, afmuse_logo_result, prepare_afmuse_story, product_value, require_job_product,
+    AFIZZY, AFMUSE, afmuse_cta, afmuse_logo_result, has_selected_product, prepare_afmuse_story,
+    product_value, require_job_product,
 )
 from ua_workflows.replica_pool_language_append import (  # noqa: E402
     advance as advance_language_append, requested_languages, source_signature as translation_source_signature,
@@ -291,9 +292,10 @@ def fingerprint(fields):
 class Runner:
     def __init__(self, run_dir: Path, feishu: Feishu, api: ReplicaAPI, auth, dry: bool, auth_mode=None,
                  redo_unverified=False, recover_confirmed=False, claim_fd=None,
-                 selective=False, test_record=None, reuse_evidence=None):
+                 selective=False, test_record=None, reuse_evidence=None, require_product=False):
         self.auth_mode = auth_mode
         self.product = AFIZZY
+        self.require_product = require_product
         self.selective = selective
         self.test_record = test_record
         self.pool_table = TEST_POOL if test_record else POOL
@@ -377,6 +379,7 @@ class Runner:
         except Exception as error:
             raise ClaimReadFailed('暂时无法核对飞书当前输入，等待重新领取') from error
         if (not claimed_row(row, self.expected_signature, self.claim_portraits, self.selective)
+                or (self.require_product and not has_selected_product(row['fields']))
                 or text(row['fields'].get('需求状态')) != '已验收'
                 or text(row['fields'].get('复刻状态')) != self.expected_status
                 or (self.adopted_job_id and text(row['fields'].get('Replica任务ID')) != self.adopted_job_id)):
@@ -2018,6 +2021,8 @@ class Runner:
         if not supported_row(row, self.selective):
             return
         rid, f = row['record_id'], row['fields']
+        if self.require_product and not has_selected_product(f):
+            return
         try:
             self.product = product_value(f)
         except ReplicaError as error:
@@ -2415,7 +2420,8 @@ def submit_translation_groups(runner, rows):
     pending, active_sources = [], set()
     for row in rows:
         fields = row['fields']
-        if text(fields.get('需求类型')) != '替换语言' or uses_v2(row):
+        if (text(fields.get('需求类型')) != '替换语言' or uses_v2(row)
+                or (runner.require_product and not has_selected_product(fields))):
             continue
         rid = identifier(row['record_id'])
         path = runner.dir / 'translation-resume' / f'{rid}.json'
@@ -2484,6 +2490,8 @@ def submit_translation_groups(runner, rows):
 
 def run_language_append(runner, row, legacy_path, heartbeat):
     """Return whether the row belongs to the additional-language flow."""
+    if runner.require_product and not has_selected_product(row['fields']):
+        return True
     rid = identifier(row['record_id'])
     path = runner.dir / 'translation-append' / rid / 'state.json'
     selected = requested_languages(row, LANG)
@@ -2668,7 +2676,8 @@ def run_watch(args):
         elif scope_path.exists():
             raise ValueError('该运行目录绑定了测试表，不能用来监听正式需求池')
         api, auth = scheduler_account(args, scan_only=True)
-        reader = Runner(root, Feishu(), api, auth, dry=True, selective=args.selective_swap, test_record=args.test_record)
+        reader = Runner(root, Feishu(), api, auth, dry=True, selective=args.selective_swap,
+                        test_record=args.test_record, require_product=not args.test_record)
 
         def launch(row, admission, record_fd, group_fd):
             rid = row['record_id']
@@ -2695,6 +2704,7 @@ def run_watch(args):
         scheduler = PoolScheduler(root, lambda: pool_rows(reader),
                                   lambda row: prepare_pool_source(row, root, auth), launch,
                                   max_workers=args.max_workers, selective=args.selective_swap,
+                                  require_product=not args.test_record,
                                   can_launch=lambda row, now: browser_auth_ready(root, row, now),
                                   review_change=lambda row, claim: review_changed_claim(reader, row, claim),
                                   report_unowned=lambda row: report_unowned(reader, row),
@@ -2795,13 +2805,14 @@ def run_worker(args):
             return
         runner = Runner(root, Feishu(), api, auth, False, auth_mode=args.auth_mode,
                         recover_confirmed=admission['recover'], claim_fd=args.claim_fd, selective=args.selective_swap,
-                        test_record=args.test_record, reuse_evidence=args.reuse_selective_evidence)
+                        test_record=args.test_record, reuse_evidence=args.reuse_selective_evidence,
+                        require_product=not args.test_record)
         runner.expected_signature = admission['signature']
         runner.expected_source_sha = admission['video_key']
         runner.ck = Checkpoint(root / 'row-checkpoints' / (args.worker_record + '.json'), auth['account_id'])
         row = next((r for r in pool_rows(runner) if r['record_id'] == args.worker_record), None)
         row = claimed_row(row, admission['signature'], admission.get('portraits'), args.selective_swap)
-        if not row:
+        if not row or (runner.require_product and not has_selected_product(row['fields'])):
             result.update(phase='superseded', message='领取后输入变化，未执行')
             return
         if not eligible(row, args.selective_swap) and not ((admission['recover'] or admission.get('refresh')) and text(row['fields'].get('复刻状态')) in BUSY
@@ -2886,7 +2897,7 @@ def main():
     feishu = Feishu()
     api = ReplicaAPI.configured(auth_mode=a.auth_mode, confirm_paid=True); auth = api.authenticate()
     runner = Runner(Path(a.run_dir), feishu, api, auth, dry=a.plan, auth_mode=a.auth_mode,
-                    redo_unverified=a.redo_unverified)
+                    redo_unverified=a.redo_unverified, require_product=True)
     rows = pool_rows(runner)
     heartbeat('scanned')
     types = {item.strip() for item in a.types.split(',') if item.strip()}
@@ -2899,7 +2910,7 @@ def main():
         f = row['fields']
         if row['record_id'] in handled or a.only and row['record_id'] != a.only:
             continue
-        if uses_v2(row):
+        if uses_v2(row) or not has_selected_product(f):
             continue
         if text(f.get('需求类型')) not in types:
             continue
@@ -2915,7 +2926,7 @@ def main():
             continue
         print('领取', row['record_id'], text(f.get('需求名称')))
         runner.active_record = None
-        runner.expected_signature = input_signature(row) if text(f.get('需求类型')) in {'替换人物', '替换语言'} else None
+        runner.expected_signature = input_signature(row)
         heartbeat('working')
         execute_row(runner, row, a.plan)
         heartbeat('scanned')

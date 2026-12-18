@@ -236,6 +236,20 @@ class WeeklyListenerTests(MainFixture):
 
 
 class MainTests(MainFixture):
+    async def test_logo_trigger_waits_for_product_and_clearing_it_holds_original_claim(self):
+        self.runner.require_product = True
+        fields = self.client.rows['recMain']['fields']
+        self.runner._admit()
+        self.assertNotIn('recMain', self.state.items)
+        self.assertFalse(any(method == 'PUT' for method, *_ in self.client.calls))
+        fields['产品'] = 'afmuse'
+        self.runner._admit()
+        self.assertEqual(self.state.items['recMain']['product'], 'afmuse')
+        self.assertTrue(self.runner._eligible('recMain'))
+        fields.pop('产品')
+        self.assertFalse(self.runner._eligible('recMain'))
+        self.assertEqual(self.state.get('recMain')['stage'], 'queued')
+
     async def test_afmuse_product_is_frozen_at_admission_without_altering_afizzy_fingerprint(self):
         entry = row()
         old = main.input_fingerprint(entry)

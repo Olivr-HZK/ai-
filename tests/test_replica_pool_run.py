@@ -603,7 +603,7 @@ def test_confirmed_review_survives_restart_only_for_same_inputs(runner):
 
 def test_main_writes_rejection_without_notification_or_completion(runner):
     row = {'record_id': 'record', 'fields': {'需求名称': 'offline', '需求类型': '替换人物',
-                                         '需求状态': '已验收', '复刻状态': '继续执行'}}
+                                         '需求状态': '已验收', '复刻状态': '继续执行', '产品': 'afizzy'}}
     runner.fe = Mock(return_value={'items': [row]})
     runner.run_row = Mock(side_effect=pool.MultiPersonUnsupported('第1张应该是女'))
     runner.put = Mock()
@@ -615,6 +615,24 @@ def test_main_writes_rejection_without_notification_or_completion(runner):
     assert '第1张应该是女' in payload['执行说明']
     assert '复刻结果' not in payload
     runner.notify.assert_not_called()
+
+
+def test_pool_translation_mandatory_product_skips_blank_before_download_or_dispatch(runner):
+    runner.require_product = True
+    rows = [{'record_id': f'recGate{i}', 'fields': {'需求类型': '替换语言', '需求状态': '已验收',
+             '复刻状态': '未启动', '目标语言（单选）': lang, '原视频': [{'file_token': 'same'}]}}
+            for i, lang in enumerate(('德语', '日语'))]
+    runner.fe = Mock(return_value={'items': rows})
+    runner.download = Mock()
+    runner.run_row = Mock()
+    with (patch.object(pool, 'Feishu'), patch.object(pool.ReplicaAPI, 'configured'),
+          patch.object(pool, 'Runner', return_value=runner), patch('sys.argv', ['pool', '--types', '替换语言'])):
+        pool.main()
+        runner.download.assert_not_called()
+        runner.run_row.assert_not_called()
+        rows[0]['fields']['产品'] = 'afmuse'
+        pool.main()
+    runner.run_row.assert_called_once_with(rows[0])
 
 
 def test_actual_assembly_works_without_tools_on_callers_path(runner):
