@@ -316,7 +316,7 @@ def verified_main_unknowns(runtime, progress, audit):
         if stage and stage.endswith('_unknown'):
             require(path.stem == record.get('record_id'), '主表未知回执行标识不符')
             actual[path.stem] = {'stage': stage, 'sha256': sha(content)}
-    require(records.keys() == actual.keys() and actual, '主表未知回执集合变化')
+    require(records.keys() == actual.keys(), '主表未知回执集合变化')
     counts = progress['counts']
     require(sum(n for stage, n in counts.items() if stage.endswith('_unknown')) == len(actual), '主表未知回执计数变化')
     for rid, saved in actual.items():
@@ -327,6 +327,46 @@ def verified_main_unknowns(runtime, progress, audit):
                      or (saved['stage']=='logo_unknown' and proof.get('running') is False
                          and proof.get('has_result') is False and proof.get('remote') in {'analysis_review','error','interrupted'})),
                 '不能确认主表未知回执处于可保留状态 '+rid)
+
+
+def verify_main_pause(runtime, progress, audit):
+    """Check only durable stages that the original watcher can resume after pausing."""
+    verified_main_unknowns(runtime, progress, audit)
+    terminal = {'verified', 'skipped_existing', 'failed', 'needs_review', 'source_failed',
+                'upload_unknown', 'logo_unknown'}
+    resumable = {'queued', 'source_ready', 'uploaded', 'analysis_ready', 'logo_accepted', 'logo_ready'}
+    require(all(not amount or stage in terminal | resumable for stage, amount in progress['counts'].items()),
+            '主表仍在提交、下载或回填，请等待本次请求收尾')
+    if not any(progress['counts'].get(stage, 0) for stage in resumable):
+        return
+    checkpoints = read(runtime/'cli-state.json')
+    uploads = list(checkpoints.get('uploads', {}).values())
+    active = {stage: 0 for stage in resumable}
+    for path in (runtime/'items').glob('*.json'):
+        value = read(path)
+        stage = value.get('stage')
+        if stage not in resumable:
+            continue
+        active[stage] += 1
+        rid = path.stem
+        require(value.get('record_id') == rid, '主表续接记录身份不符')
+        receipts = [entry for entry in uploads
+                    if entry.get('identity', {}).get('path') == value.get('source_path')]
+        if stage in {'queued', 'source_ready'}:
+            require(not value.get('job_id') and all(
+                entry.get('stage') in {'upload_not_submitted', 'upload_retry'} and entry.get('request_not_applied')
+                for entry in receipts), '主表准备中的任务存在待核实上传 '+rid)
+            continue
+        job = value.get('job_id')
+        require(job and len(receipts) == 1 and receipts[0].get('stage') == 'uploaded'
+                and receipts[0].get('ids') == [job], '主表在途任务缺少已确认的原视频回执 '+rid)
+        if stage in {'logo_accepted', 'logo_ready'}:
+            logo = checkpoints.get('logos', {}).get(job, {})
+            require(logo.get('stage') == 'logo_accepted' and logo.get('receipt', {}).get('id') == job
+                    and logo.get('receipt', {}).get('last_action') == 'logo_replace',
+                    '主表在途任务缺少已确认的原换 Logo 回执 '+rid)
+    require(all(amount == progress['counts'].get(stage, 0) for stage, amount in active.items()),
+            '主表在途计数正在变化，请重新核对')
 
 
 def idle(labels, main_unknowns=None):
@@ -354,6 +394,9 @@ def idle(labels, main_unknowns=None):
     for label in set(labels) & WORKERS.keys():
         runtime = WORKERS[label]
         progress = read(runtime/'progress.json')
+        if label == MAIN and main_unknowns is not None:
+            verify_main_pause(runtime, progress, main_unknowns)
+            continue
         require(progress.get('all_terminal') is True and not progress.get('reconciliation_pending'),
                 f'{label} 有在途任务或正在对账')
         if any(n and stage.endswith('_unknown') for stage, n in progress['counts'].items()):
@@ -453,6 +496,8 @@ class Mini:
             if label in self.labels:
                 with lock(folder/'watcher.lock'):
                     require(read(folder/'worker.json').get('finished_at'), '监听未正常退出')
+                    if label == MAIN and self.main_unknowns is not None:
+                        verify_main_pause(folder, read(folder/'progress.json'), self.main_unknowns)
         if BRIDGE in self.labels:
             require('ua_workflows.replica_auth_bridge' not in ps, '认证桥尚未退出')
 

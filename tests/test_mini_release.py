@@ -244,6 +244,24 @@ def test_main_unknown_exception_requires_audited_byte_exact_parked_tasks(tmp_pat
         release.verified_main_unknowns(tmp_path, progress, audit)
 
 
+def test_cooperative_main_pause_keeps_confirmed_inflight_job_without_replaying(tmp_path):
+    (tmp_path/'items').mkdir()
+    release.save(tmp_path/'items/recActive.json', {
+        'record_id': 'recActive', 'stage': 'logo_accepted', 'job_id': 'replica-job', 'source_path': '/source.mp4'})
+    path = tmp_path/'cli-state.json'
+    ck = {'uploads': {'key': {'stage': 'uploaded', 'ids': ['replica-job'], 'identity': {'path': '/source.mp4'}}},
+          'logos': {'replica-job': {'stage': 'logo_accepted',
+                                  'receipt': {'id': 'replica-job', 'last_action': 'logo_replace'}}}}
+    release.save(path, ck)
+    audit = {'checked_at': time.time(), 'records': {}}
+    progress = {'counts': {'logo_accepted': 1}}
+    release.verify_main_pause(tmp_path, progress, audit)
+    ck['logos']['replica-job']['stage'] = 'logo_intent'
+    release.save(path, ck)
+    with pytest.raises(RuntimeError, match='缺少已确认的原换 Logo 回执'):
+        release.verify_main_pause(tmp_path, progress, audit)
+
+
 def test_manual_pause_preserved(monkeypatch, tmp_path):
     worker = tmp_path/'pause-requested'
     worker.write_text('already paused')
