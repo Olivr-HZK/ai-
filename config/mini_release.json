@@ -13,6 +13,7 @@
       "source": "e2c8abc04ebfe9d92bbc5962ddfd5807925d7a8e",
       "promote": [],
       "retain": [
+        "ua_workflows/afizzy_feedback.py",
         "ua_workflows/replica_cli.py",
         "ua_workflows/replica_main_fixed_logo.py",
         "ua_workflows/replica_main_images.py",
@@ -38,6 +39,7 @@
         "ua_workflows/xhs_daily.py"
       ],
       "retain": [
+        "ua_workflows/afizzy_feedback.py",
         "ua_workflows/replica_cli.py",
         "ua_workflows/replica_main_fixed_logo.py",
         "ua_workflows/replica_main_images.py",
