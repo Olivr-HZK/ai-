@@ -473,6 +473,11 @@ def checkpoint_hashes(labels):
     return {str(p): sha(p.read_bytes()) for folder in folders for p in folder.rglob('*.json') if p.is_file()}
 
 
+def swap_processes_running(ps):
+    return any(('replica_pool_run.py' in line and 'replica-pool-run' in line)
+               or 'replica_pool_watch.py' in line for line in ps.splitlines())
+
+
 class Mini:
     def __init__(self, labels, token, main_unknowns=None):
         self.labels, self.token = labels, token
@@ -534,13 +539,14 @@ class Mini:
                                 for line in processes().splitlines()), '翻译池开始处理新任务')
             subprocess.run(['launchctl', 'bootout', DOMAIN+'/'+label], check=True, timeout=60)
             wait_for(lambda: launch_state(label) == 'unloaded', '服务未卸载 '+label)
+        # launchd may remove the job before the two service children have exited.
+        wait_for(lambda: not swap_processes_running(processes()), '等待换人子进程退出超时', 30)
         self.stopped()
 
     def stopped(self):
         require(all(launch_state(s) == 'unloaded' for s in self.labels), '服务在发布时被重新加载')
         ps = processes()
-        require(not any('replica_pool_run.py' in line and 'replica-pool-run' in line
-                        or 'replica_pool_watch.py' in line for line in ps.splitlines()), '仍有换人进程')
+        require(not swap_processes_running(ps), '仍有换人进程')
         if TRANSLATE in self.labels:
             require(not any('replica_pool_run.py' in line and 'replica-pool-translate' in line
                             for line in ps.splitlines()), '仍有翻译进程')

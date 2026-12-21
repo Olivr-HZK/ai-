@@ -346,3 +346,18 @@ def test_batch_review_policy_does_not_restart_live_replica_workers():
                   {**current, key: (b'{}', False)}, {**current, key: (b'{', False)}, {}):
         labels = release.affected_services(old, mixed)
         assert release.MAIN in labels and release.WEEK in labels and release.TRANSLATE in labels
+
+
+def test_stop_waits_for_swap_children_but_rechecks_before_install(monkeypatch):
+    child = '123 python scripts/replica_pool_watch.py'
+    run = '456 python scripts/replica_pool_run.py --run-dir data/replica-pool-run'
+    translate = '789 python scripts/replica_pool_run.py --run-dir data/replica-pool-translate'
+    monkeypatch.setattr(release, 'launch_state', lambda _: 'unloaded')
+    snapshots = Mock(side_effect=[child, run, translate, translate, child])
+    monkeypatch.setattr(release, 'processes', snapshots)
+    monkeypatch.setattr(time, 'sleep', lambda _: None)
+    controller = release.Mini([release.SWAP], 'test')
+    controller.stop()
+    assert snapshots.call_count == 4
+    with pytest.raises(RuntimeError, match='仍有换人进程'):
+        controller.stopped()
