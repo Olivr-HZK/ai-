@@ -20,6 +20,7 @@
         "ua_workflows/social_chat_plugin_handoff.py"
       ],
       "retain": [
+        "ua_workflows/afizzy_feedback.py",
         "ua_workflows/replica_cli.py",
         "ua_workflows/replica_main_fixed_logo.py",
         "ua_workflows/replica_main_images.py",
@@ -47,6 +48,7 @@
         "ua_workflows/social_chat_meme_style.py"
       ],
       "retain": [
+        "ua_workflows/afizzy_feedback.py",
         "ua_workflows/replica_cli.py",
         "ua_workflows/replica_main_fixed_logo.py",
         "ua_workflows/replica_main_images.py",

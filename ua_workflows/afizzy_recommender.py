@@ -410,6 +410,18 @@ def route_for(table_id, *, destination=False, allow_main_table=False):
 
 def read_records(client, route, fields, *, day=None, before=None, view=None):
     """Read only allowlisted columns. Preserve actual URLs in rich text."""
+    fields = tuple(fields)
+    live = _live_records(client, route, fields, day=day, before=before, view=view)
+    if (before and not day and not view and fields == (*INPUT_FIELDS, '复刻需求类型')
+            and route == route_for(MAIN_TABLE)):
+        # Merge at history capture. Previously frozen snapshots stay untouched.
+        from ua_workflows.afizzy_feedback import augment
+        yield from augment(live, before, MAIN_TABLE)
+    else:
+        yield from live
+
+
+def _live_records(client, route, fields, *, day, before, view):
     params = {'field_names': json.dumps(list(fields), ensure_ascii=False), 'page_size': 200,
               'text_field_as_array': 'true'}
     if day:
