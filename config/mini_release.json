@@ -8,7 +8,8 @@
         "ua_workflows/replica_main_translation.py",
         "ua_workflows/social_chat_replica.py",
         "ua_workflows/afizzy_daily.py",
-        "ua_workflows/social_chat_plugin_review_plan.py"
+        "ua_workflows/social_chat_plugin_review_plan.py",
+        "skills/social-chat-browser-daily/references/headless-daily.md"
       ]
     },
     "watcher": {
