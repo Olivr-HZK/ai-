@@ -1,5 +1,11 @@
 # Afizzy 03:00 日流程入口与依赖
 
+## 2026-12-21 男性角色不再要求恋爱剧情
+
+新批按冻结的 `male-display-meme-v4` 和 `character-style-v3` 执行，适用于各竞品。常规素材确认无真人角色、男性为主体且有实质展示，即通过内容审核。权谋、校园竞争、冒险、战斗等可保留。女频诉求 `female_oriented_appeal` 仍如实记录，`no` 或 `uncertain` 均不影响入选。不能因缺少恋爱互动而将男性展示记为不足。
+
+真人角色、女性主体、无主体及只有头像或短暂出镜的素材仍排除。主体、真人或男性展示存疑先补看，仍不清楚则待核。已确认的无真人色情meme例外、使用风险标注、封面与模板去重不变。旧批按原 scope 续跑，旧调度摘要不覆盖新批规则。
+
 ## 2026-12-15 推荐分与推荐理由
 
 新批把配置中的 `recommendation_policy` 冻结到 scope。旧 scope 未启用时沿用原流程，不改历史选集或回执。推荐只给已入选素材排序参考，保留原估值排名、附件名和全部入选项，不触发复刻。
@@ -10,7 +16,7 @@
 2. 生成完整业务字段列表 desired，含目标日期、唯一键、平台、来源和审核字段。可在评分副本附加 source_attachment_sizes。对整批调用 `plan_recommendations(client, route, schema, scope, desired)`，按唯一键将返回的两列合入对应记录，保存完整计划后再分批写入。中断续接使用原计划，禁止把辅助字段写入主表。
 3. 新建独立 Feishu 会话，读回本批原记录并调用 `verify_recommendations(rows, plan)`。分差须小于 1e-6，理由逐字相同，原业务列和附件仍须按原流程核验。全部通过才登记已交付。
 
-2026-12-07 起，新批以实际 scope 的 `male-display-female-oriented-meme-v3`、`character-style-v3` 为准。调度摘要若还引用 v2，优先执行 [色情meme保留与风格标签](../skills/social-chat-browser-daily/references/headless-daily.md#2026-12-07-色情meme保留与风格标签)。对封面去重候选完成色情meme复核及恢复，再按证据联合审核。确认同类素材按格式例外保留并仅打「色情meme」，写入原素材记录并独立读回。
+v3 和 v4 均保留原格式复核。调度摘要若还引用 v2，优先执行 [色情meme保留与风格标签](../skills/social-chat-browser-daily/references/headless-daily.md#2026-12-07-色情meme保留与风格标签)。对封面去重候选完成色情meme复核及恢复，再按证据联合审核。确认同类素材按格式例外保留并仅打「色情meme」，写入原素材记录并独立读回。
 
 2026-12-03 起，新批按项目 Skill 的无头日流程生成「使用风险」高、中、低单选值，写入原素材记录并独立读回。视频检测到动态水印时直接标高。风险检查只负责标注，原有入选规则继续执行。
 

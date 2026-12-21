@@ -6,12 +6,18 @@
       "promote": [
         "ua_workflows/replica_main_table.py",
         "ua_workflows/replica_main_translation.py",
-        "ua_workflows/social_chat_replica.py"
+        "ua_workflows/social_chat_replica.py",
+        "ua_workflows/afizzy_daily.py",
+        "ua_workflows/social_chat_plugin_review_plan.py"
       ]
     },
     "watcher": {
       "source": "e2c8abc04ebfe9d92bbc5962ddfd5807925d7a8e",
-      "promote": [],
+      "promote": [
+        "ua_workflows/afizzy_daily.py",
+        "ua_workflows/social_chat_plugin_review_plan.py",
+        "ua_workflows/social_chat_plugin_handoff.py"
+      ],
       "retain": [
         "ua_workflows/replica_cli.py",
         "ua_workflows/replica_main_fixed_logo.py",
@@ -35,7 +41,9 @@
         "ua_workflows/afizzy_attachment.py",
         "ua_workflows/guangdada_direct.py",
         "ua_workflows/guangdada_headless_ui.py",
-        "ua_workflows/xhs_daily.py"
+        "ua_workflows/xhs_daily.py",
+        "ua_workflows/social_chat_content_policy.py",
+        "ua_workflows/social_chat_meme_style.py"
       ],
       "retain": [
         "ua_workflows/replica_cli.py",
@@ -47,7 +55,12 @@
         "ua_workflows/replica_pool_selective.py",
         "ua_workflows/replica_products.py",
         "ua_workflows/replica_recovery.py",
-        "ua_workflows/social_chat_replica.py"
+        "ua_workflows/social_chat_replica.py",
+        "config/social_chat_browser_daily.json",
+        "ua_workflows/afizzy_daily.py",
+        "ua_workflows/social_chat_style_tags.py",
+        "ua_workflows/social_chat_plugin_review_plan.py",
+        "ua_workflows/social_chat_plugin_handoff.py"
       ]
     }
   }

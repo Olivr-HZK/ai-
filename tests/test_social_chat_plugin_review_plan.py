@@ -210,7 +210,8 @@ def test_verified_product_crossday_and_identity_conflict():
     result = plan('2026-10-25', unknown, {r['id']:vector(0) for r in unknown}, product_mapping=mapping)
     assert len(result['review_queue']) == 2
 
-def test_meme_cover_review_restores_both_dedupe_stages_with_source_evidence(tmp_path):
+@pytest.mark.parametrize('version', ['male-display-female-oriented-meme-v3', 'male-display-meme-v4'])
+def test_meme_cover_review_restores_both_dedupe_stages_with_source_evidence(tmp_path, version):
     from ua_workflows import social_chat_meme_style as meme
     from ua_workflows.social_chat_content_policy import policy_for
     index, cache, r = fixture_index(tmp_path)
@@ -218,7 +219,7 @@ def test_meme_cover_review_restores_both_dedupe_stages_with_source_evidence(tmp_
                {**r, 'id': 'explicit-relaunch', 'relaunch': {'value': True}}]
     index.write_text(json.dumps(records))
     output = tmp_path / 'plan.json'
-    kwargs = {'content_review_policy': policy_for(meme.CONTENT_VERSION)}
+    kwargs = {'content_review_policy': policy_for(version)}
     prepare_queue('2026-10-25', index, cache, output, **kwargs)
     pending = json.loads(output.read_text())
     assert pending['meme_cover_review']['status'] == 'pending'

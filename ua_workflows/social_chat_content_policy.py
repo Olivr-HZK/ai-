@@ -6,6 +6,16 @@ NO_REAL_PERSON = 'no-real-person-v1'
 MALE_PRIMARY_NO_REAL_PERSON = 'male-character-no-real-person-v1'
 PLUGIN_COMPANION = 'male-display-female-oriented-no-talking-head-v1'
 PLUGIN_FEEDBACK = 'male-display-female-oriented-no-real-person-v2'
+MALE_DISPLAY = 'male-display-no-real-person-v4'
+DISPLAY_POLICIES = (PLUGIN_COMPANION, PLUGIN_FEEDBACK, MALE_DISPLAY, *meme.CONTENT_VERSIONS)
+APPEAL_RECORD_ONLY = (MALE_DISPLAY, meme.CONTENT_VERSION)
+MALE_DISPLAY_GUIDE = (
+    '无真人角色、男性为明确主体且有实质展示时，内容通过。权谋、校园竞争、奇幻冒险、战斗等不要求恋爱或陪伴剧情。'
+    '如实记录 checks.real_person_presence、primary_subject、male_character_display 和 female_oriented_appeal。'
+    '女频诉求仅记录，no 或 uncertain 均不影响入选。不能将缺少恋爱剧情记成男性展示不足。'
+    '真人角色、女性主体、无主体或缺少实质男性展示仍排除，头像或短暂出镜不足以通过。真人、主次或展示存疑须补看，仍不明确则待核。'
+    '已确认的无真人特定格式例外按批次原规则处理。'
+)
 WARM_WHOLESOME = 'warm-wholesome-adults-only-v1'
 USAGE_RISK_LABEL = 'usage-risk-label-v1'
 USAGE_RISK_WITH_WATERMARK = 'usage-risk-label-v2'
@@ -148,15 +158,17 @@ def _combined_decision(content, safety):
 
 
 def policy_for(version):
-    if version in (PLUGIN_COMPANION, PLUGIN_FEEDBACK, meme.CONTENT_VERSION):
+    if version in DISPLAY_POLICIES:
         policy = {'version': version, 'male_display': 'required',
                   'female_oriented_appeal': 'required', 'uncertain': 'not_admitted'}
+        if version in APPEAL_RECORD_ONLY:
+            policy['female_oriented_appeal'] = 'record_only'
         if version == PLUGIN_COMPANION:
             policy['real_person_talking_head'] = 'exclude'
         else:
             policy.update(real_person='exclude', female_primary='exclude',
                           gender_evidence='context_not_costume', hands_only='retain_existing_scope')
-        if version == meme.CONTENT_VERSION:
+        if version in meme.CONTENT_VERSIONS:
             policy['meme_format'] = 'review_and_keep_confirmed'
         return policy
     policy = {'version': version, 'real_person': 'exclude', 'uncertain': 'review'}
@@ -180,9 +192,9 @@ def validate_review(scope, review):
         raise ValueError('Unsupported content review policy')
     if review.get('review_policy') != version:
         raise ValueError('Review must explicitly use ' + version)
-    if version in (PLUGIN_COMPANION, PLUGIN_FEEDBACK, meme.CONTENT_VERSION):
+    if version in DISPLAY_POLICIES:
         checks = review.get('checks', {})
-        meme_match = meme.outcome(review) if version == meme.CONTENT_VERSION else 'no_match'
+        meme_match = meme.outcome(review) if version in meme.CONTENT_VERSIONS else 'no_match'
         if version != PLUGIN_COMPANION:
             presence = checks.get('real_person_presence')
             if presence not in ('present', 'absent', 'uncertain'):
@@ -212,12 +224,13 @@ def validate_review(scope, review):
             male, appeal = checks.get('male_character_display'), checks.get('female_oriented_appeal')
             if male not in ('yes', 'no', 'uncertain') or appeal not in ('yes', 'no', 'uncertain'):
                 raise ValueError('Male display and female-oriented evidence are required')
-            expected = 'exclude' if 'no' in (male, appeal) else 'review' if 'uncertain' in (male, appeal) else 'keep'
+            required = (male,) if version in APPEAL_RECORD_ONLY else (male, appeal)
+            expected = 'exclude' if 'no' in required else 'review' if 'uncertain' in required else 'keep'
         if meme_match == 'uncertain' and expected == 'exclude' and checks.get('real_person_presence') != 'present':
             expected = 'review'
         if review.get('decision') != _combined_decision(expected, safety_decision):
             raise ValueError('Plugin content evidence and decision disagree')
-        if version == meme.CONTENT_VERSION:
+        if version in meme.CONTENT_VERSIONS:
             meme.validate_style_contract(review)
         return True
     presence = review.get('checks', {}).get('real_person_presence')
@@ -273,7 +286,7 @@ def main(argv=None):
         validate_selection_safety(policy, selection)
         scope_file = args.run_dir / 'scope.json'
         scope = daily.load(scope_file) if scope_file.is_file() else {}
-        new_meme_scope = scope.get('content_review_policy', {}).get('version') == meme.CONTENT_VERSION
+        new_meme_scope = scope.get('content_review_policy', {}).get('version') in meme.CONTENT_VERSIONS
         if new_meme_scope:
             cover_plan = daily.load(args.run_dir / 'pre-review/plan.json')
             if cover_plan.get('meme_cover_review', {}).get('status') != 'reviewed':

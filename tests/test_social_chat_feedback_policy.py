@@ -38,6 +38,7 @@ def test_new_scopes_pin_feedback_but_existing_scopes_keep_their_policy(tmp_path)
     assert scope['content_review_policy'] == policy_for(meme.CONTENT_VERSION)
     assert scope['style_tagging'] == style_policy(meme.STYLE_VERSION)
     task=(new_dir/'handoff-task.md').read_text()
+    assert '不要求恋爱或陪伴剧情' in task
     assert '--meme-cover-review' in task and 'R0617' in task
     assert '非口播真人恋爱剧情可保留' not in task
 
@@ -64,4 +65,53 @@ def test_evidence_backed_meme_format_bypasses_subject_only(subject):
             validate_review(scope, bad)
     r['checks']['meme_format'] = 'no_match'
     with pytest.raises(ValueError, match='decision disagree'):
+        validate_review(scope, r)
+
+
+@pytest.mark.parametrize('appeal', ['yes', 'no', 'uncertain'])
+@pytest.mark.parametrize('display,subject,presence,decision', [
+    ('yes', 'male', 'absent', 'keep'),
+    ('no', 'male', 'absent', 'exclude'),
+    ('uncertain', 'male', 'absent', 'review'),
+    ('yes', 'female', 'absent', 'exclude'),
+    ('yes', 'none', 'absent', 'exclude'),
+    ('yes', 'mixed', 'absent', 'review'),
+    ('yes', 'male', 'present', 'exclude'),
+    ('yes', 'male', 'uncertain', 'review'),
+])
+def test_appeal_is_evidence_only_in_new_daily_and_weekly_reviews(appeal, display, subject, presence, decision):
+    from ua_workflows.social_chat_content_policy import MALE_DISPLAY
+    for version in (meme.CONTENT_VERSION, MALE_DISPLAY):
+        scope = {'content_review_policy': policy_for(version)}
+        assert scope['content_review_policy']['female_oriented_appeal'] == 'record_only'
+        r = review(presence, subject, decision)
+        r['review_policy'] = version
+        r['checks'].update(male_character_display=display, female_oriented_appeal=appeal, meme_format='no_match')
+        assert validate_review(scope, r)
+        with pytest.raises(ValueError, match='disagree'):
+            validate_review(scope, {**r, 'decision': 'exclude' if decision == 'keep' else 'keep'})
+
+
+def test_no_romance_keeps_male_display_without_rewriting_frozen_v3(tmp_path):
+    config = daily.load(daily.CONFIG)
+    old = copy.deepcopy(config)
+    old['plugin_handoff']['content_review_policy'] = policy_for(meme.LEGACY_CONTENT_VERSION)
+    daily.prepare('2026-12-20', tmp_path, old)
+    before = (tmp_path / 'scope.json').read_bytes()
+    daily.prepare('2026-12-20', tmp_path, config)
+    assert (tmp_path / 'scope.json').read_bytes() == before
+    r = review(decision='exclude')
+    r['checks'].update(female_oriented_appeal='no', meme_format='no_match')
+    for version in (PLUGIN_FEEDBACK, meme.LEGACY_CONTENT_VERSION):
+        r['review_policy'] = version
+        assert policy_for(version)['female_oriented_appeal'] == 'required'
+        assert validate_review({'content_review_policy': policy_for(version)}, r)
+    r.update(review_policy=meme.CONTENT_VERSION, decision='keep')
+    frozen = daily.load(tmp_path / 'scope.json')['content_review_policy']
+    with pytest.raises(ValueError, match='explicitly use'):
+        validate_review({'content_review_policy': frozen}, r)
+    scope = {'content_review_policy': policy_for(meme.CONTENT_VERSION)}
+    assert validate_review(scope, r)
+    del r['checks']['female_oriented_appeal']
+    with pytest.raises(ValueError, match='required'):
         validate_review(scope, r)

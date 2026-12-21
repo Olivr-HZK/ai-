@@ -237,9 +237,10 @@ def prepare_queue(target, index, cache, output, policy=None, history_vector_pack
                            'source_vectors':bundle['manifest']['vectors'],'images_required':False}
     result = plan(target, records, vectors, policy, product_mapping)
     from ua_workflows import social_chat_meme_style as meme
-    if (content_review_policy or {}).get('version') == meme.CONTENT_VERSION:
+    content_version = (content_review_policy or {}).get('version')
+    if content_version in meme.CONTENT_VERSIONS:
         from ua_workflows.social_chat_content_policy import policy_for
-        if content_review_policy != policy_for(meme.CONTENT_VERSION):
+        if content_review_policy != policy_for(content_version):
             raise ValueError('Unsupported meme content review policy')
         decisions = result['decisions']
         candidates = {row['id']: row for row in records if row['id'] in decisions

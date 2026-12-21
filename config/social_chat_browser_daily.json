@@ -29,9 +29,9 @@
     "mode": "manual_zip",
     "processing_policy_version": "dedupe-first-joint-review-v3",
     "content_review_policy": {
-      "version": "male-display-female-oriented-meme-v3",
+      "version": "male-display-meme-v4",
       "male_display": "required",
-      "female_oriented_appeal": "required",
+      "female_oriented_appeal": "record_only",
       "real_person": "exclude",
       "female_primary": "exclude",
       "gender_evidence": "context_not_costume",

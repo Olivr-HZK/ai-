@@ -34,8 +34,8 @@ def validate_style(scope, review):
         return None  # Historical scopes do not acquire a new review requirement.
     validate_style_policy(policy)
     tags = review.get('style_tags')
-    if review.get('review_policy') == meme.CONTENT_VERSION or (isinstance(tags, list) and meme.LABEL in tags):
-        if review.get('review_policy') != meme.CONTENT_VERSION or policy['version'] != meme.STYLE_VERSION:
+    if review.get('review_policy') in meme.CONTENT_VERSIONS or (isinstance(tags, list) and meme.LABEL in tags):
+        if review.get('review_policy') not in meme.CONTENT_VERSIONS or policy['version'] != meme.STYLE_VERSION:
             raise ValueError('Meme style tag requires the matching content and style policies')
         meme.validate_style_contract(review)
     if review.get('decision') != 'keep':

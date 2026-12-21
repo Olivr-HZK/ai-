@@ -65,6 +65,7 @@ def window(scheduled_date, settings):
 
 
 def current_policy():
+    from . import social_chat_content_policy as content
     from .social_chat_content_policy import safety_policy_for
     from .social_chat_plugin_review_plan import POLICY
     from .social_chat_product_identity import load_default_mapping
@@ -76,7 +77,11 @@ def current_policy():
             or cfg.get('content_safety_policy') != safety_policy_for('usage-risk-label-v2')):
         raise ValueError('日流程规则版本变化，需核对周流程兼容性')
     groups = daily.load(daily.ROOT / cfg['daily_workflow']['completion_broadcast']['product_groups'])
-    return {'ranking': cfg['ranking'], 'clip': POLICY, 'content': plugin['content_review_policy'],
+    # The isolated weekly collector still uses its v2 style vocabulary without meme tags.
+    review = plugin['content_review_policy']
+    if review == content.policy_for(content.PLUGIN_FEEDBACK):
+        review = content.policy_for(content.MALE_DISPLAY)
+    return {'ranking': cfg['ranking'], 'clip': POLICY, 'content': review,
             'content_safety': cfg['content_safety_policy'], 'style': cfg['style_tagging'],
             'orientation': plugin['media_orientation_policy'],
             'cover_identity': load_default_mapping(), 'report_products': groups,

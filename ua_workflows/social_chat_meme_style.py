@@ -1,7 +1,9 @@
 """Evidence contract for the user's app-comparison meme format."""
 from collections import Counter
 
-CONTENT_VERSION = 'male-display-female-oriented-meme-v3'
+LEGACY_CONTENT_VERSION = 'male-display-female-oriented-meme-v3'
+CONTENT_VERSION = 'male-display-meme-v4'
+CONTENT_VERSIONS = (LEGACY_CONTENT_VERSION, CONTENT_VERSION)
 STYLE_VERSION = 'character-style-v3'
 LABEL = '色情meme'
 STYLE_FIELD = '风格标签'

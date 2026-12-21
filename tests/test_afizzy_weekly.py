@@ -648,3 +648,18 @@ def test_new_table_can_use_only_hash_verified_predecessor_copy(screened):
     checked['receipt_sha256'] = sha(path)
     with pytest.raises(ValueError, match='原附件不一致'):
         weekly.plan(root, '2026-12-21', updated)
+
+
+def test_weekly_male_display_retains_isolated_style_and_previous_policy(monkeypatch, tmp_path):
+    from ua_workflows import social_chat_content_policy as content
+    from ua_workflows.social_chat_style_tags import style_policy
+    config = weekly.daily.load(weekly.CURRENT_CONFIG)
+    config['plugin_handoff']['content_review_policy'] = content.policy_for(content.PLUGIN_FEEDBACK)
+    config['style_tagging'] = style_policy()
+    path = tmp_path / 'weekly-config.json'
+    weekly.write(path, config)
+    monkeypatch.setattr(weekly, 'CURRENT_CONFIG', path)
+    policy = weekly.current_policy()
+    assert policy['content'] == content.policy_for(content.MALE_DISPLAY)
+    assert policy['style'] == style_policy()
+    assert weekly.daily.load(path) == config

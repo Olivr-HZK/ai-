@@ -326,3 +326,23 @@ def test_commands_from_baseline_through_rollback(fixture, monkeypatch):
     release.verify(roots, a, a.keys() | b.keys())
     with pytest.raises(RuntimeError, match='基线'):
         run('rollback')
+
+
+def test_batch_review_policy_does_not_restart_live_replica_workers():
+    key = ('daily', 'config/social_chat_browser_daily.json')
+    def package(version, appeal, table='original'):
+        data = {'plugin_handoff': {'content_review_policy': {
+            'version': version, 'female_oriented_appeal': appeal, 'real_person': 'exclude'}},
+            'feishu': {'table_id': table}}
+        return {key: (json.dumps(data).encode(), False),
+                ('watcher', 'ua_workflows/social_chat_content_policy.py'): (version.encode(), False)}
+    old = package('male-display-female-oriented-meme-v3', 'required')
+    current = package('male-display-meme-v4', 'record_only')
+    assert release.affected_services(old, current) == [release.SWAP]
+    assert release.affected_services(current, old) == [release.SWAP]
+    assert release.affected_services(old, old) == []
+    for mixed in (package('unknown', 'record_only'), package('male-display-meme-v4', 'record_only', 'other'),
+                  {**current, ('daily', 'ua_workflows/replica_main_table.py'): (b'changed', False)},
+                  {**current, key: (b'{}', False)}, {**current, key: (b'{', False)}, {}):
+        labels = release.affected_services(old, mixed)
+        assert release.MAIN in labels and release.WEEK in labels and release.TRANSLATE in labels

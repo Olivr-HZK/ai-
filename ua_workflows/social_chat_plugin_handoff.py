@@ -118,12 +118,12 @@ def prepare(target, run_dir, config, source_zips=(), execution_origin='manual'):
                 raise ValueError('Approved image replication brand reference changed or is missing')
             scope['image_replication_after_ingestion'] = json.loads(json.dumps(replication))
     from ua_workflows import social_chat_meme_style as meme
-    from ua_workflows.social_chat_content_policy import policy_for, PLUGIN_COMPANION, PLUGIN_FEEDBACK
+    from ua_workflows.social_chat_content_policy import MALE_DISPLAY_GUIDE, policy_for, PLUGIN_COMPANION, PLUGIN_FEEDBACK
     content_policy = scope['content_review_policy']
-    if content_policy.get('version') not in (PLUGIN_COMPANION, PLUGIN_FEEDBACK, meme.CONTENT_VERSION) or content_policy != policy_for(content_policy.get('version')):
+    if content_policy.get('version') not in (PLUGIN_COMPANION, PLUGIN_FEEDBACK, *meme.CONTENT_VERSIONS) or content_policy != policy_for(content_policy.get('version')):
         raise ValueError('Unsupported plugin handoff content policy')
     validate_style_policy(scope['style_tagging'])
-    if (content_policy['version'] == meme.CONTENT_VERSION) != (scope['style_tagging']['version'] == meme.STYLE_VERSION):
+    if (content_policy['version'] in meme.CONTENT_VERSIONS) != (scope['style_tagging']['version'] == meme.STYLE_VERSION):
         raise ValueError('Meme content and style policies must be pinned together')
     processing = scope.get('processing_policy')
     if processing is not None:
@@ -200,8 +200,10 @@ def prepare(target, run_dir, config, source_zips=(), execution_origin='manual'):
     review_steps += '''
 2026-11-03最新规则：原素材采集、筛选和入表核验后结束，保存待复刻清单并记awaiting_manual_trigger。视频与图片复刻改为用户手动触发；历史scope的自动启用标记不构成新启动授权。需求池手动状态触发规则以当前用户确认的配置为准，未确认前不得提交。启动后内部继续自动排队、核验和结果回填。
 用户手动启动后，按skills/social-chat-browser-daily/references/image-replication.md或视频CLI处理明确选中的记录，不重复付费或覆盖原素材。'''
-    if content_policy['version'] == meme.CONTENT_VERSION:
-        content_rule = meme.REVIEW_GUIDE
+    if content_policy['version'] in meme.CONTENT_VERSIONS:
+        admission = (MALE_DISPLAY_GUIDE if content_policy['version'] == meme.CONTENT_VERSION
+                     else '旧批 v3 普通素材仍要求男性主体、男性实质展示、明确女频诉求且无真人角色。')
+        content_rule = admission + '\n' + meme.REVIEW_GUIDE
         review_steps += '\n' + meme.COVER_GUIDE
     elif content_policy['version'] == PLUGIN_FEEDBACK:
         content_rule = ('男性角色有意义展示、女频恋爱/伴侣陪伴相关；明确真人角色出现即排除，视频/照片/静态图均适用，不以主持或口播为前提。'

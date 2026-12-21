@@ -263,6 +263,53 @@ import """ + imports
         subprocess.run([python, '-B', '-c', code], cwd=target, check=True, timeout=60, env=env)
 
 
+# These modules are invoked by the batch collector, never the long-running
+# table workers. Collection locks still cover both daily and weekly runs.
+REVIEW_MODULES = {
+    'ua_workflows/afizzy_daily.py', 'ua_workflows/afizzy_weekly.py',
+    'ua_workflows/social_chat_content_policy.py', 'ua_workflows/social_chat_meme_style.py',
+    'ua_workflows/social_chat_plugin_handoff.py', 'ua_workflows/social_chat_plugin_review_plan.py',
+    'ua_workflows/social_chat_style_tags.py',
+}
+
+
+def only_review_policy(old, new):
+    """The workers share the JSON for its Feishu route. Never ignore other edits."""
+    if not old or not new or old[1] != new[1]:
+        return False
+    try:
+        left, right = json.loads(old[0]), json.loads(new[0])
+        def split(config):
+            policy = config['plugin_handoff']['content_review_policy']
+            values = policy.pop('version'), policy.pop('female_oriented_appeal')
+            return values, json.dumps(config, sort_keys=True)
+        old_policy, old_rest = split(left)
+        new_policy, new_rest = split(right)
+        return old_rest == new_rest and {old_policy, new_policy} == {
+            ('male-display-female-oriented-meme-v3', 'required'),
+            ('male-display-meme-v4', 'record_only'),
+        }
+    except (TypeError, KeyError, ValueError, AttributeError):
+        return False
+
+
+def affected_services(before, after):
+    changes = delta(before, after)
+    # Mixed releases use the full union of service checks. Do not classify
+    # watcher scripts, shared runtime helpers or arbitrary config as review code.
+    config = ('daily', 'config/social_chat_browser_daily.json')
+    if config not in changes or not only_review_policy(before.get(config), after.get(config)):
+        return services(changes)
+    for key in changes:
+        role, path = key
+        if key == config or path in REVIEW_MODULES:
+            continue
+        if role == 'daily' and path.endswith('.md') and managed(role, path):
+            continue
+        return services(changes)
+    return [SWAP] if changes else []
+
+
 def services(changes):
     labels = {SWAP} if changes else set()
     for role, n in changes:
@@ -687,7 +734,7 @@ def execute(action, source, work, main_unknowns=None):
         require(re.fullmatch('[0-9a-f]{32}', job['id']), '无效事务编号')
         old, new = job['previous'], job['target']
         a, b = previous_state(source, old), previous_state(source, new)
-        labels = services(delta(a, b))
+        labels = affected_services(a, b)
         transaction(STORE, ROOTS, a, b, old, new, Mini(labels, job['id'], main_unknowns), recover=True)
         return {'status': 'recovered', 'commit': read(current)['commit']}
     require(not pending.exists(), '上次发布没有结束，请先执行 recover')
@@ -709,7 +756,7 @@ def execute(action, source, work, main_unknowns=None):
     if action == 'deploy' and old and changes:
         history = history + [old['commit']]
     target = build_state(commit, b, history)
-    labels = services(changes)
+    labels = affected_services(a, b)
     result = {'status': 'verified' if old else 'baseline_matches', 'current': old and old['commit'],
               'target': commit, 'managed_files': len(b), 'changes': ['/'.join(k) for k in changes],
               'affected_services': labels, 'previous': history[-1] if history else None}
