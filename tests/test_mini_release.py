@@ -336,6 +336,32 @@ def test_cooperative_main_pause_keeps_confirmed_inflight_job_without_replaying(t
         release.verify_main_pause(tmp_path, progress, audit)
 
 
+def test_main_pause_only_accepts_an_intact_download_with_no_attachment_write(tmp_path):
+    (tmp_path/'items').mkdir()
+    (tmp_path/'results').mkdir()
+    output = tmp_path/'results/video.mp4'
+    output.write_bytes(b'verified video')
+    item = {'record_id': 'recDownloaded', 'stage': 'downloaded', 'job_id': 'job1', 'source_path': '/file.mp4',
+            'output': {'path': str(output), 'size': output.stat().st_size, 'full_decode_passed': True,
+                       'sha256': release.sha(output.read_bytes())}}
+    item_path = tmp_path/'items/recDownloaded.json'
+    release.save(item_path, item)
+    release.save(tmp_path/'cli-state.json', {
+        'uploads': {'u': {'stage': 'uploaded', 'ids': ['job1'], 'identity': {'path': '/file.mp4'}}},
+        'logos': {'job1': {'stage': 'logo_accepted', 'receipt': {'id': 'job1', 'last_action': 'logo_replace'}}},
+    })
+    progress = {'counts': {'downloaded': 1}}
+    audit = {'checked_at': time.time(), 'records': {}}
+    release.verify_main_pause(tmp_path, progress, audit)
+    release.save(item_path, {**item, 'feishu_token': 'already-uploaded'})
+    with pytest.raises(RuntimeError, match='缺少可续接'):
+        release.verify_main_pause(tmp_path, progress, audit)
+    release.save(item_path, item)
+    output.write_bytes(b'untrusted data')
+    with pytest.raises(RuntimeError, match='与原回执不符'):
+        release.verify_main_pause(tmp_path, progress, audit)
+
+
 def test_manual_pause_preserved(monkeypatch, tmp_path):
     worker = tmp_path/'pause-requested'
     worker.write_text('already paused')

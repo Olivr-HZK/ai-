@@ -391,7 +391,7 @@ def verify_main_pause(runtime, progress, audit):
     verified_main_unknowns(runtime, progress, audit)
     terminal = {'verified', 'skipped_existing', 'failed', 'needs_review', 'source_failed',
                 'upload_unknown', 'logo_unknown'}
-    resumable = {'queued', 'source_ready', 'uploaded', 'analysis_ready', 'logo_accepted', 'logo_ready'}
+    resumable = {'queued', 'source_ready', 'uploaded', 'analysis_ready', 'logo_accepted', 'logo_ready', 'downloaded'}
     require(all(not amount or stage in terminal | resumable for stage, amount in progress['counts'].items()),
             '主表仍在提交、下载或回填，请等待本次请求收尾')
     if not any(progress['counts'].get(stage, 0) for stage in resumable):
@@ -417,11 +417,25 @@ def verify_main_pause(runtime, progress, audit):
         job = value.get('job_id')
         require(job and len(receipts) == 1 and receipts[0].get('stage') == 'uploaded'
                 and receipts[0].get('ids') == [job], '主表在途任务缺少已确认的原视频回执 '+rid)
-        if stage in {'logo_accepted', 'logo_ready'}:
+        if stage in {'logo_accepted', 'logo_ready', 'downloaded'}:
             logo = checkpoints.get('logos', {}).get(job, {})
             require(logo.get('stage') == 'logo_accepted' and logo.get('receipt', {}).get('id') == job
                     and logo.get('receipt', {}).get('last_action') == 'logo_replace',
                     '主表在途任务缺少已确认的原换 Logo 回执 '+rid)
+        if stage == 'downloaded':
+            # A cooperative pause may interrupt between the verified local
+            # download and the first attachment write. Never accept a write intent.
+            output = value.get('output') or {}
+            path = Path(output.get('path') or '')
+            require(not any(value.get(key) for key in ('delivery_kind', 'feishu_token', 'write_batch_id'))
+                    and output.get('full_decode_passed') is True
+                    and path.is_absolute() and path.resolve().is_relative_to((runtime/'results').resolve())
+                    and path.is_file() and type(output.get('size')) is int
+                    and path.stat().st_size == output['size'],
+                    '主表已下载成片缺少可续接的本地回执 '+rid)
+            with path.open('rb') as stream:
+                require(hashlib.file_digest(stream, 'sha256').hexdigest() == output.get('sha256'),
+                        '主表已下载成片与原回执不符 '+rid)
     require(all(amount == progress['counts'].get(stage, 0) for stage, amount in active.items()),
             '主表在途计数正在变化，请重新核对')
 
