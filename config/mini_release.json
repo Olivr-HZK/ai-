@@ -7,6 +7,7 @@
         "ua_workflows/replica_main_table.py",
         "ua_workflows/replica_main_translation.py",
         "ua_workflows/replica_studio_api.py",
+        "ua_workflows/replica_submit_capacity.py",
         "ua_workflows/social_chat_replica.py",
         "ua_workflows/afizzy_daily.py",
         "ua_workflows/social_chat_plugin_review_plan.py",
