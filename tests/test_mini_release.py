@@ -2,6 +2,7 @@ import json
 """Exercise the actual publisher on isolated paths. Never contact launchd or the network."""
 from contextlib import nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock
 import os
 import sys
@@ -224,6 +225,7 @@ def test_release_stops_only_the_detached_bridge_with_its_production_socket(monke
     stopped = []
     monkeypatch.setattr(release, 'owned_bridge_processes', lambda: list(live))
     monkeypatch.setattr(release, 'launch_state', lambda label: 'unloaded')
+    monkeypatch.setattr(release, 'remove_inactive_bridge_socket', lambda *args: None)
     monkeypatch.setattr(release.subprocess, 'check_output',
                         lambda args, **kwargs: (f'p7236\nfcwd\nn{root}\n' if 'cwd' in args
                                                 else f'p7236\nf7\nn/tmp/replica-cli-{uid}-{digest}.sock\n'))
@@ -239,6 +241,24 @@ def test_release_stops_only_the_detached_bridge_with_its_production_socket(monke
     with pytest.raises(RuntimeError, match='无法唯一核对'):
         release.stop_owned_bridge()
     assert len(stopped) == 1
+
+
+def test_release_only_removes_a_disconnected_owned_bridge_socket(monkeypatch):
+    with TemporaryDirectory(dir='/tmp', prefix='mini-') as folder:
+        lockfile = Path(folder)/'bridge.lock'
+        lockfile.touch()
+        path = Path(folder)/'bridge.sock'
+        with release.socket.socket(release.socket.AF_UNIX) as server:
+            server.bind(str(path))
+        path.chmod(0o600)
+        probe = Mock()
+        monkeypatch.setattr(release.socket, 'socket', lambda *args: nullcontext(probe))
+        probe.connect_ex.return_value = 0
+        with pytest.raises(RuntimeError, match='仍有监听者'):
+            release.remove_inactive_bridge_socket(path, lockfile)
+        probe.connect_ex.return_value = release.errno.ECONNREFUSED
+        release.remove_inactive_bridge_socket(path, lockfile)
+        assert not path.exists()
 
 
 def test_weekly_change_is_only_routed_to_installed_role():

@@ -2,6 +2,7 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
+import errno
 import fcntl
 import hashlib
 import io
@@ -12,6 +13,7 @@ import plistlib
 import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -492,22 +494,36 @@ def owned_bridge_processes():
 def stop_owned_bridge():
     """Stop the existing detached broker only after its launchd job has unloaded."""
     brokers = owned_bridge_processes()
-    if not brokers:
-        return
-    require(launch_state(BRIDGE) == 'unloaded' and len(brokers) == 1 and brokers[0][1] == os.getuid(),
-            '无法唯一核对待停止的生产认证桥')
-    pid, _ = brokers[0]
-    cwd = subprocess.check_output(['/usr/sbin/lsof', '-a', '-p', str(pid), '-d', 'cwd', '-Fn'],
-                                  text=True, timeout=15).splitlines()
-    sockets = subprocess.check_output(['/usr/sbin/lsof', '-a', '-p', str(pid), '-U', '-Fn'],
-                                      text=True, timeout=15).splitlines()
     root = ROOTS['daily']
     suffix = hashlib.sha256(str(root).encode()).hexdigest()[:10]
-    socket_name = f'n/tmp/replica-cli-{os.getuid()}-{suffix}.sock'
-    require(f'n{root}' in cwd and socket_name in sockets and owned_bridge_processes() == brokers,
-            '生产认证桥的目录、套接字或进程归属有变化')
-    os.kill(pid, signal.SIGTERM)
-    wait_for(lambda: not owned_bridge_processes(), '等待认证桥退出超时', 45)
+    socket_path = Path(f'/tmp/replica-cli-{os.getuid()}-{suffix}.sock')
+    require(launch_state(BRIDGE) == 'unloaded', '认证桥服务仍在运行')
+    if brokers:
+        require(len(brokers) == 1 and brokers[0][1] == os.getuid(), '无法唯一核对待停止的生产认证桥')
+        pid, _ = brokers[0]
+        cwd = subprocess.check_output(['/usr/sbin/lsof', '-a', '-p', str(pid), '-d', 'cwd', '-Fn'],
+                                      text=True, timeout=15).splitlines()
+        sockets = subprocess.check_output(['/usr/sbin/lsof', '-a', '-p', str(pid), '-U', '-Fn'],
+                                          text=True, timeout=15).splitlines()
+        require(f'n{root}' in cwd and f'n{socket_path}' in sockets and owned_bridge_processes() == brokers,
+                '生产认证桥的目录、套接字或进程归属有变化')
+        os.kill(pid, signal.SIGTERM)
+        wait_for(lambda: not owned_bridge_processes(), '等待认证桥退出超时', 45)
+    remove_inactive_bridge_socket(socket_path, STATE/'data/replica-cli/bridge.lock')
+
+
+def remove_inactive_bridge_socket(path, lockfile):
+    if not path.exists() and not path.is_symlink():
+        return
+    with lock(lockfile):
+        original = path.lstat()
+        require(stat.S_ISSOCK(original.st_mode) and original.st_uid == os.getuid() and not original.st_mode & 0o077,
+                '认证桥套接字归属不符')
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(2)
+            require(client.connect_ex(str(path)) == errno.ECONNREFUSED, '认证桥套接字仍有监听者')
+        require(path.lstat().st_ino == original.st_ino, '认证桥套接字在检查期间变化')
+        path.unlink()
 
 
 class Mini:
@@ -603,8 +619,17 @@ class Mini:
                         require(read(p).get('release') == self.token, '不清除其他任务的暂停标记')
                         p.unlink()
                 if launch_state(label) == 'unloaded':
+                    starting = time.time()
                     subprocess.run(['launchctl', 'bootstrap', DOMAIN, str(PLISTS/(label+'.plist'))],
                                    check=True, timeout=60)
+                    if label == BRIDGE:
+                        def authenticated():
+                            path = STATE/'data/deployment/bridge-supervisor.json'
+                            if not path.is_file():
+                                return False
+                            value = read(path)
+                            return value['at'] >= starting and value['phase'] == 'authenticated'
+                        wait_for(authenticated, '认证桥未确认原账号会话', 75)
             except Exception as exc:
                 errors.append(f'{label}: {exc}')
         require(not errors, str(errors))
