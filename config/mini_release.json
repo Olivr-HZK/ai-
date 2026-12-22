@@ -6,6 +6,7 @@
       "promote": [
         "ua_workflows/replica_main_table.py",
         "ua_workflows/replica_main_translation.py",
+        "ua_workflows/replica_studio_api.py",
         "ua_workflows/social_chat_replica.py",
         "ua_workflows/afizzy_daily.py",
         "ua_workflows/social_chat_plugin_review_plan.py",
@@ -30,6 +31,7 @@
         "ua_workflows/replica_pool_selective.py",
         "ua_workflows/replica_products.py",
         "ua_workflows/replica_recovery.py",
+        "ua_workflows/replica_studio_api.py",
         "ua_workflows/social_chat_replica.py"
       ]
     },
@@ -58,6 +60,7 @@
         "ua_workflows/replica_pool_selective.py",
         "ua_workflows/replica_products.py",
         "ua_workflows/replica_recovery.py",
+        "ua_workflows/replica_studio_api.py",
         "ua_workflows/social_chat_replica.py",
         "config/social_chat_browser_daily.json",
         "ua_workflows/afizzy_daily.py",
