@@ -207,6 +207,32 @@ class MainFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class MainProductBranchTests(MainFixture):
+    async def test_renamed_afizzy_ignores_other_product_and_protects_untouched_old_demand(self):
+        physical = row()
+        fields = physical['fields']
+        fields['Afizzy 复刻需求'] = fields.pop(main.TYPE)
+        fields['Afizzy 翻译'] = fields.pop(main.LANGUAGE)
+        fields['Afmuse 复刻需求'] = ['替换语言']
+        fields['Afmuse 翻译'] = ['韩语']
+        projected = main.AfizzyMainTableFeishu.row(physical)
+        self.assertEqual(projected['fields'][main.TYPE], '替换logo')
+        self.assertEqual(projected['fields'][main.LANGUAGE], [])
+        self.assertEqual(projected['fields'][main.PRODUCT_FIELD], 'afizzy')
+        self.assertEqual(main.AfizzyMainTableFeishu.writes({main.RESULT: [], main.USAGE_RISK: '未发现风险'}),
+                         {'Afizzy 成品': [], 'Afizzy 复刻风险': '未发现风险'})
+        self.client.rows['recMain'] = projected
+        self.runner.settings = {**self.settings, 'afizzy_named_fields': True}
+        hold = self.root / main.AFIZZY_HOLD
+        save_private(hold, {'table_id': main.TABLE, 'requests': {'recMain': ['替换logo', []]}})
+        self.runner._admit()
+        self.assertNotIn('recMain', self.state.items)
+        projected['fields'][main.TYPE] = None
+        self.runner._admit()
+        self.assertEqual(json.loads(hold.read_bytes())['requests'], {})
+        projected['fields'][main.TYPE] = '替换logo'
+        self.runner._admit()
+        self.assertIn('recMain', self.state.items)
+
     async def test_same_main_row_triggers_distinct_product_language_admissions(self):
         class SameTable(Feishu):
             def listing(self, route):

@@ -422,7 +422,15 @@ def read_records(client, route, fields, *, day=None, before=None, view=None):
 
 
 def _live_records(client, route, fields, *, day, before, view):
-    params = {'field_names': json.dumps(list(fields), ensure_ascii=False), 'page_size': 200,
+    legacy = '复刻需求类型'
+    physical = legacy
+    if legacy in fields and route == route_for(MAIN_TABLE):
+        field = client.call('GET', route + '/fields/fldiz88vZA')['field']
+        physical = field['field_name']
+        if field['field_id'] != 'fldiz88vZA' or physical not in (legacy, 'Afizzy 复刻需求'):
+            raise ValueError('Main-table Replica request field identity changed')
+    params = {'field_names': json.dumps([physical if name == legacy else name for name in fields], ensure_ascii=False),
+              'page_size': 200,
               'text_field_as_array': 'true'}
     if day:
         params['filter'] = f'CurrentValue.[目标日期]="{date.fromisoformat(day).isoformat()}"'
@@ -434,7 +442,10 @@ def _live_records(client, route, fields, *, day, before, view):
     while True:
         page = client.call('GET', route + '/records', params=params)
         for raw in page.get('items') or []:
-            yield normalize_record_texts(raw)
+            row = normalize_record_texts(raw)
+            if physical != legacy and physical in row['fields']:
+                row['fields'][legacy] = row['fields'].pop(physical)
+            yield row
         if not page.get('has_more'):
             break
         cursor = page.get('page_token')
