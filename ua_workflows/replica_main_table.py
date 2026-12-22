@@ -35,6 +35,12 @@ USAGE_RISK = '换logo风险'
 SOURCE, RESULT = '竞品素材（图片/视频/Playable）去除男频', '复刻附件'
 ACTIONS = ['替换logo', '替换语言']
 WEEKLY_TABLE = 'tblXooXCcXYgXfPj'
+AFMUSE_COLUMNS = {
+    TYPE: 'Afmuse 复刻需求', LANGUAGE: 'Afmuse 翻译', RESULT: 'Afmuse 成品',
+    USAGE_RISK: 'Afmuse 复刻风险', MESSAGE: 'Afmuse 执行说明', STATUS: 'Afmuse 复刻需求状态',
+    PROGRESS: 'Afmuse 复刻执行进度', EXECUTION: 'Afmuse 复刻执行标识', JOB: 'Afmuse 复刻任务ID',
+}
+AFMUSE_RISKS = {'高风险': '高', '待复查': '中', '未发现风险': '低', '未评估': None}
 
 
 def weekly_module():
@@ -63,6 +69,14 @@ def config(path=CONFIG):
             or v.get('allowed_actions') != ACTIONS or v.get('translation_requires_logo') is not True
             or v.get('video_logo_policy') not in (None, FIXED_LOGO_POLICY)):
         raise ValueError('Main-table request destination or type trigger changed')
+    if 'afmuse_fields' in v:
+        ids = v['afmuse_fields']
+        if (table or v['table_id'] != TABLE or not isinstance(ids, dict) or ids.keys() != set(AFMUSE_COLUMNS.values())
+                or any(not isinstance(field_id, str) or not re.fullmatch(r'fld[A-Za-z0-9]+', field_id)
+                       for field_id in ids.values())
+                or len(set(ids.values())) != len(ids) or set(ids.values()) & set(v['fields'].values())):
+            raise ValueError('Afmuse main-table columns must have independent Feishu field IDs')
+        v['fields'] = {**v['fields'], **{key: ids[name] for key, name in AFMUSE_COLUMNS.items()}}
     return v
 
 
@@ -167,6 +181,66 @@ class MainTableFeishu(ReplicaFeishu):
         return {'record': rows[0]}
 
 
+class AfmuseMainTableFeishu:
+    """Present the Afmuse columns to the existing main-table pipeline."""
+
+    def __init__(self, client):
+        self.client = client
+
+    @property
+    def session(self):
+        return self.client.session
+
+    def listing(self, route):
+        if not route.endswith('/fields'):
+            raise ValueError('Unexpected Afmuse branch listing')
+        schema = self.client.listing(route)
+        by_name = {field['field_name']: field for field in schema}
+        shared = [field for field in schema if field['field_name'] not in AFMUSE_COLUMNS]
+        return shared + [{**by_name[name], 'field_name': key} for key, name in AFMUSE_COLUMNS.items()
+                         if name in by_name]
+
+    @staticmethod
+    def row(value):
+        original = value['fields']
+        fields = {key: val for key, val in original.items() if key not in AFMUSE_COLUMNS}
+        fields.update({key: original[name] for key, name in AFMUSE_COLUMNS.items() if name in original})
+        fields[PRODUCT_FIELD] = AFMUSE
+        fields[USAGE_RISK] = next((level for level, label in AFMUSE_RISKS.items()
+                                  if label == fields.get(USAGE_RISK)), '未评估')
+        fields['_legacy_afmuse_execution'] = (original.get(PRODUCT_FIELD) == AFMUSE and
+                                               any(original.get(key) for key in (EXECUTION, JOB, RESULT)))
+        return {**value, 'fields': fields}
+
+    @staticmethod
+    def writes(fields):
+        if set(fields) - AFMUSE_COLUMNS.keys():
+            raise ValueError('Afmuse branch attempted to write a shared field')
+        return {AFMUSE_COLUMNS[key]: AFMUSE_RISKS[value] if key == USAGE_RISK else value
+                for key, value in fields.items()}
+
+    def call(self, method, route, **kwargs):
+        if route.endswith('/records/search') and method == 'POST':
+            body = kwargs['json']
+            condition = body['filter']
+            kwargs['json'] = {**body, 'filter': {**condition, 'conditions': [
+                {**entry, 'field_name': AFMUSE_COLUMNS[entry['field_name']]}
+                for entry in condition['conditions']]}}
+            result = self.client.call(method, route, **kwargs)
+            return {**result, 'items': [self.row(row) for row in result.get('items') or []]}
+        if route.endswith('/records/batch_update') and method == 'POST':
+            body = kwargs['json']
+            kwargs['json'] = {**body, 'records': [{**entry, 'fields': self.writes(entry['fields'])}
+                                                 for entry in body['records']]}
+        elif method == 'PUT' and '/records/' in route:
+            body = kwargs['json']
+            kwargs['json'] = {**body, 'fields': self.writes(body['fields'])}
+        elif method != 'GET':
+            raise ValueError('Unexpected Afmuse branch table operation')
+        result = self.client.call(method, route, **kwargs)
+        return {**result, 'record': self.row(result['record'])} if result.get('record') else result
+
+
 class MainState(PoolState):
     def __init__(self, root, settings):
         root = Path(root).resolve()
@@ -176,6 +250,8 @@ class MainState(PoolState):
         identity = {'workflow': settings['workflow_id'] if table else 'main_table_replica',
                     'app_token': table.app_token if table else APP, 'table_id': settings.get('table_id', TABLE),
                     'source_field': SOURCE, 'target_field': RESULT}
+        if settings.get('afmuse_fields'):
+            identity['afmuse_fields'] = settings['afmuse_fields']
         if table:
             identity.update(schema_sha256=table.schema_sha256, expected_account=settings['expected_account'],
                             source_field_id=settings['fields'][SOURCE], target_field_id=settings['fields'][RESULT],
@@ -187,7 +263,8 @@ class MainState(PoolState):
                 'source_field': SOURCE, 'target_field': RESULT, 'date_field': '目标日期',
                 'media_type_field': '素材类型', 'media_orientation_policy': POLICY})
         State.__init__(self, root)
-        if any(self.scope.get(key) != value for key, value in identity.items()):
+        if (any(self.scope.get(key) != value for key, value in identity.items())
+                or self.scope.get('afmuse_fields') != settings.get('afmuse_fields')):
             raise ValueError('Main-table runtime belongs to another workflow')
 
     def path(self, record_id):
@@ -229,6 +306,7 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
 
     def __init__(self, state, settings, *args, feishu=None, require_product=False, **kwargs):
         owned = feishu is None
+        self.settings = settings
         self.table_id = settings.get('table_id', TABLE)
         self.weekly_table = weekly_context(settings)
         self.require_product = require_product
@@ -247,7 +325,7 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
         table = getattr(self, 'weekly_table', None)
         client = MainTableFeishu(table) if table else MainTableFeishu()
         client.table_id = self.table_id
-        return client
+        return AfmuseMainTableFeishu(client) if self.settings.get('afmuse_fields') else client
 
     def refresh_feishu(self):
         if self._owns_feishu and (self.feishu is None or time.monotonic() - self._feishu_auth_at >= 3600):
@@ -268,11 +346,16 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
         fields = {f['field_name']: f for f in schema}
         types = {TYPE: (3, 4), LANGUAGE: 4, PORTRAIT: 17, STATUS: 3, PROGRESS: 3, MESSAGE: 1,
                  EXECUTION: 1, JOB: 1, SOURCE: 17, RESULT: 17}
+        if self.settings.get('afmuse_fields'):
+            options = (fields.get(TYPE, {}).get('property') or {}).get('options', [])
+            if {option.get('name') for option in options} != set(ACTIONS):
+                raise ValueError('Afmuse request options must match the original main-table options')
         if self.settings['fields'].get(USAGE_RISK):
             types[USAGE_RISK] = 3
             risk_field = fields.get(USAGE_RISK, {})
             options = (risk_field.get('property') or {}).get('options', [])
-            if not set(LOGO_USAGE_RISKS) <= {option.get('name') for option in options}:
+            risk_values = {'高', '中', '低'} if self.settings.get('afmuse_fields') else set(LOGO_USAGE_RISKS)
+            if not risk_values <= {option.get('name') for option in options}:
                 raise ValueError('Main-table usage risk select options changed')
         if getattr(self, 'weekly_table', None):
             self.weekly_table.validate_schema(schema, types)
@@ -330,6 +413,12 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
                     continue
             row = record(self.feishu, self.route, rid)
             f = row['fields']
+            if f.get('_legacy_afmuse_execution'):
+                continue
+            if (not table and not self.settings.get('afmuse_fields') and rid not in self.state.items
+                    and f.get(PRODUCT_FIELD) == AFMUSE
+                    and any(f.get(AFMUSE_COLUMNS[key]) for key in (TYPE, EXECUTION, JOB, RESULT))):
+                continue
             if self.require_product and not has_selected_product(f):
                 continue
             delivery = weekly_module().delivered_source(row, table, SOURCE) if table else None
@@ -499,7 +588,7 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
         item = self.state.items[rid]
         row = record(self.feishu, self.route, rid)
         f = row['fields']; files = f.get(SOURCE) or []
-        if self.require_product and not has_selected_product(f):
+        if f.get('_legacy_afmuse_execution') or (self.require_product and not has_selected_product(f)):
             return False
         try:
             sources = [source_identity(x) for x in files]
@@ -603,7 +692,15 @@ def main(argv=None):
     p.add_argument('--background', action='store_true')
     args = p.parse_args(argv); settings = config(args.config)
     table = weekly_context(settings)
-    args.run_dir = args.run_dir or (weekly_module().RUNTIME if table or settings['table_id'] == WEEKLY_TABLE else DATA_DIR / 'replica-main-table-worker')
+    if table or settings['table_id'] == WEEKLY_TABLE:
+        default_run = weekly_module().RUNTIME
+    elif settings.get('afmuse_fields'):
+        default_run = DATA_DIR / 'replica-main-table-afmuse-worker'
+    else:
+        default_run = DATA_DIR / 'replica-main-table-worker'
+    args.run_dir = args.run_dir or default_run
+    if settings.get('afmuse_fields') and args.run_dir.resolve() == (DATA_DIR/'replica-main-table-worker').resolve():
+        raise ValueError('Afmuse branch requires an independent runtime directory')
     if table:
         weekly_module().check_runtime(args.run_dir)
     if args.action == 'pause':
@@ -619,7 +716,7 @@ def main(argv=None):
         obj.table_id = settings['table_id']
         obj.feishu = obj.table_client()
         obj.route = obj.destination_route()
-        if table:
+        if table or settings.get('afmuse_fields'):
             obj.validate_destination_fields(obj.feishu.listing(obj.route + '/fields'))
         print(json.dumps({'requested_record_ids': [r['record_id'] for r in obj.requested_rows()
                                                    if not table or weekly_module().delivered_source(r, table, SOURCE)],
@@ -649,6 +746,8 @@ def main(argv=None):
               'trigger_values': ACTIONS, 'demand_pool_bound': False,
               'auth_mode': settings.get('auth_mode'), 'video_logo_policy': settings.get('video_logo_policy'),
               'usage_risk_enabled': bool(settings['fields'].get(USAGE_RISK))}
+    if settings.get('afmuse_fields'):
+        worker.update(product=AFMUSE, trigger_field=AFMUSE_COLUMNS[TYPE])
     save_private(args.run_dir / 'worker.json', worker)
     try:
         (args.run_dir / 'pause-requested').unlink(missing_ok=True)

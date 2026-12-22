@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>素材流 · Replica</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <section class="sign-in" id="sign-in" hidden>
+    <div class="sign-in-box"><span class="mark" aria-hidden="true">▶</span>
+      <h1>Imitator 素材流</h1><p>使用 Guru 账号访问团队素材和换 Logo 需求池。</p>
+      <a class="primary" href="/auth/login">使用 Guru 登录</a><p id="login-message" role="alert"></p>
+    </div>
+  </section>
+  <div class="workspace" id="workspace">
+    <header class="topbar">
+      <div class="brand"><span class="mark" aria-hidden="true">▶</span><span>素材流 <small> / REPLICA</small></span></div>
+      <div class="nav">
+        <form id="sign-out" action="/auth/logout" method="post" hidden><button class="ghost" type="submit">退出</button></form>
+        <button class="ghost" type="button" id="refresh" aria-label="刷新素材">↻ <span>刷新</span></button>
+        <button class="ghost drafts-button" type="button" id="show-drafts">草稿 <b id="draft-count">0</b></button>
+      </div>
+    </header>
+    <form class="filters" id="filter-bar" aria-label="筛选素材">
+      <label class="advertiser-filter"><span>广告主</span><input id="filter-advertiser" type="search" aria-label="广告主" list="advertiser-options" placeholder="搜索广告主" autocomplete="off"><datalist id="advertiser-options"></datalist></label>
+      <label><span>语言</span><select id="filter-language" aria-label="语言"><option value="">全部语言</option></select></label>
+      <label><span>风格</span><select id="filter-style" aria-label="风格"><option value="">全部风格</option></select></label>
+      <button class="ghost clear-filters" id="clear-filters" type="button" aria-label="清除筛选">清除</button>
+    </form>
+    <main class="layout">
+      <aside class="archive" aria-label="每日素材">
+        <div class="archive-heading">
+          <div><h1>每日素材</h1><p>日期从新到旧</p></div>
+          <span class="archive-icon" aria-hidden="true">▤</span>
+        </div>
+        <label class="mobile-date">日期 <select id="day-picker" aria-label="素材日期"></select></label>
+        <div id="dates" class="dates"></div>
+        <div class="keyboard-hint"><kbd>↑</kbd><kbd>↓</kbd> 切换视频</div>
+      </aside>
+      <section class="screen" aria-label="视频素材流">
+        <div class="screen-top">
+          <div class="screen-date" id="screen-date"></div>
+          <div id="progress" class="progress" aria-live="polite"></div>
+        </div>
+        <div id="feed" class="feed" tabindex="0" aria-label="上下滑动查看素材"><div class="notice">正在读取每日素材…</div></div>
+        <div class="screen-bottom">
+          <div class="now-playing"><h2 id="video-name"></h2><div id="tags" class="tags"></div></div>
+          <div class="actions">
+            <button class="icon-button" id="previous" aria-label="上一条" title="上一条">↑</button>
+            <button class="icon-button" id="next" aria-label="下一条" title="下一条">↓</button>
+            <button class="ghost history-shortcut" id="open-history" type="button">记录</button>
+            <button id="open-editor" class="primary mobile-config" type="button">配置复刻 <span aria-hidden="true">↗</span></button>
+          </div>
+        </div>
+      </section>
+      <aside id="editor" class="editor" aria-label="复刻配置">
+        <div class="editor-head">
+          <div><h2>复刻配置</h2><p id="editor-material">请先选择一条视频</p></div>
+          <button class="icon-button close-editor" id="close-editor" type="button" aria-label="关闭配置">×</button>
+        </div>
+        <div class="editor-tabs">
+          <button type="button" id="tab-config" aria-pressed="true">配置</button>
+          <button type="button" id="tab-history" aria-pressed="false">成品与记录 <b id="history-count">0</b></button>
+        </div>
+        <div class="editor-body">
+          <div id="configurations"></div>
+          <button class="add-config" type="button" id="add-product">＋ 添加产品</button>
+        </div>
+        <div class="editor-footer">
+          <div class="outputs">
+            <div class="outputs-title"><strong>预计成片</strong><span id="output-count"></span></div>
+            <div id="outputs"></div>
+          </div>
+          <button class="primary" id="save-draft" type="button">保存草稿</button>
+          <button class="primary" id="submit-request" type="button" hidden>提交到需求池</button>
+          <p id="editor-note">草稿保存在当前浏览器，不触发生产</p>
+        </div>
+        <section class="history-panel" id="history-panel" aria-label="成品与记录" hidden></section>
+      </aside>
+    </main>
+  </div>
+  <div id="overlay" class="overlay" hidden></div>
+  <dialog id="draft-dialog">
+    <div class="dialog-head"><h2>复刻草稿</h2><form method="dialog"><button class="icon-button" aria-label="关闭草稿">×</button></form></div>
+    <div id="draft-list"></div>
+    <button type="button" id="export-drafts" class="ghost">导出草稿 JSON</button>
+  </dialog>
+  <dialog id="result-dialog" class="result-dialog">
+    <div class="dialog-head"><h2 id="result-title">换 Logo 成品</h2><form method="dialog"><button class="icon-button" aria-label="关闭成品">×</button></form></div>
+    <video id="result-video" controls playsinline preload="metadata"></video>
+  </dialog>
+  <output id="toast" class="toast" aria-live="polite" hidden></output>
+</body>
+</html>

@@ -1,0 +1,20 @@
+apiVersion: sso.upupup.today/v1alpha1
+kind: OIDCClient
+metadata:
+  name: imitator
+  team: personal
+spec:
+  displayName: Imitator · 换 Logo 需求池
+  environment: production
+  profile: web-confidential
+  redirectUris:
+    - https://imitator.myguru.cn/auth/callback
+  postLogoutRedirectUris:
+    - https://imitator.myguru.cn/auth/logged-out
+  scopes:
+    required:
+      - openid
+      - profile
+      - email
+  consent: required
+  clientAuthentication: client_secret

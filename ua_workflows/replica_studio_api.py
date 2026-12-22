@@ -21,6 +21,7 @@ from urllib.parse import quote, unquote, urljoin, urlsplit
 import requests
 
 BASE_URL = 'https://replica-studio.upupup.today'
+PRODUCTS = frozenset({'afizzy', 'afmuse'})
 BUSY = {'queued', 'analyzing', 'planning', 'making_images', 'making_portraits',
         'generating', 'exporting', 'translating', 'replacing_logo'}
 TRANSLATION_LANGUAGES = frozenset('zh en ja de fr ko ru uk pt it es id nl tr fil ms el fi hr sk pl sv hi bg ro ar cs da ta hun vi th yue'.split())
@@ -70,6 +71,13 @@ def validate_workflow_body(method, path, body):
                 or type(body['revision']) is not int or body['revision'] < 0):
             raise ReplicaError('unsupported_action', 'Recycle only the specified job with its current revision')
     if method == 'PUT':
+        if path == '/api/jobs/product':
+            if (not isinstance(body, dict) or set(body) != {'ids', 'product'}
+                    or not isinstance(body['ids'], list) or len(body['ids']) != 1
+                    or not isinstance(body['product'], str) or body['product'] not in PRODUCTS):
+                raise ReplicaError('unsupported_action', 'Select one Replica job and an allowed product')
+            identifier(body['ids'][0])
+            return
         if not isinstance(body, dict) or type(body.get('revision')) is not int or body['revision'] < 0:
             raise ReplicaError('unsupported_action', 'A current job revision is required')
         if set(body) == {'revision', 'cast_members'}:
@@ -162,7 +170,7 @@ def allowed(method, path):
             re.fullmatch(r'/api/jobs/[A-Za-z0-9_-]{1,64}', path) or
             re.fullmatch(r'/api/source-uploads/[a-f0-9]{32}', path))
     if method == 'PUT':
-        return bool(re.fullmatch(r'/api/jobs/[A-Za-z0-9_-]{1,64}', path))
+        return path == '/api/jobs/product' or bool(re.fullmatch(r'/api/jobs/[A-Za-z0-9_-]{1,64}', path))
     return method == 'POST' and (path in {'/api/jobs', '/api/jobs/download/files'} or bool(
         re.fullmatch(r'/api/jobs/[A-Za-z0-9_-]{1,64}/actions/(logo_replace|translate|export|videos|analyze)', path) or portrait_path(path)))
 
@@ -467,6 +475,41 @@ class ReplicaAPI:
 
     def settings(self):
         return self.request('GET', '/api/settings')
+
+    def switch_product(self, job_id, product):
+        job_id = identifier(job_id)
+        payload = {'ids': [job_id], 'product': product}
+        validate_workflow_body('PUT', '/api/jobs/product', payload)
+        before = self.job(job_id)
+        if before.get('product') == product:
+            return before
+        if before.get('status') in BUSY or (before.get('dashboard') or {}).get('running'):
+            raise ReplicaError('task_busy', 'Wait for the current Replica job to finish before changing its product')
+        receipt = self.request('PUT', '/api/jobs/product', body=payload)
+        if job_id in receipt.get('running', []):
+            raise ReplicaError('task_busy', 'Replica reports that this job is still running')
+        if receipt.get('product') != product or receipt.get('updated') != [job_id]:
+            raise ReplicaError('result_unknown', 'Replica did not confirm the product change for the selected job')
+        updated = self.job(job_id)
+        if updated.get('product') != product:
+            raise ReplicaError('result_unknown', 'Replica job readback did not match the selected product')
+        return updated
+
+    def product_logo_options(self, product):
+        if not isinstance(product, str) or product not in PRODUCTS:
+            raise ReplicaError('unsupported_action', 'Select an allowed product')
+        settings = self.settings()
+        catalog = next((item for item in settings.get('products', []) if item.get('id') == product), None)
+        defaults = (settings.get('product_settings', {}).get(product) or {}).get('logo_replace_defaults') or {}
+        if (not settings.get('logo_replace', {}).get('available') or not catalog
+                or defaults.get('replace_name') != catalog.get('name')
+                or not isinstance(defaults.get('logo_id'), str)):
+            raise ReplicaError('unavailable', 'Replica did not confirm Logo defaults for the selected product')
+        toggles = ('remove_cta', 'remove_gameplay', 'remove_watermarks', 'rename_voice')
+        if any(type(defaults.get(key)) is not bool for key in toggles):
+            raise ReplicaError('unavailable', 'Replica returned incomplete product-specific Logo settings')
+        return {'use_defaults': True, 'logo_mode': 'smart', 'brand': '', 'logo_id': defaults['logo_id'],
+                'replace_name': defaults['replace_name'], **{key: defaults[key] for key in toggles}}
 
     def smart_options(self):
         logo = self.settings().get('logo_replace') or {}

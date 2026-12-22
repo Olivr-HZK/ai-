@@ -1,0 +1,11 @@
+{
+  "app": "imitator",
+  "domain": "imitator.myguru.cn",
+  "ssh_target": "hk4",
+  "deploy_mode": "mac_origin",
+  "gateway_auth": "none",
+  "application_auth": "guru_oidc",
+  "origin_port": 8792,
+  "remote_loopback_port": 18792,
+  "health_path": "/healthz"
+}

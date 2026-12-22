@@ -106,6 +106,10 @@ class MultiPersonUnsupported(RuntimeError):
     """参考图数量、顺序或性别无法通过校验，需要人工处理。"""
 
 
+class ReferenceCorrectionNeeded(MultiPersonUnsupported):
+    """执行人需要补图或调整参考图对应关系。"""
+
+
 class CastInputNeeded(RuntimeError):
     def __init__(self, listing, reason):
         super().__init__(reason)
@@ -405,6 +409,8 @@ class Runner:
                          params={'user_id_type': 'open_id'}, json={'fields': fields})
         if table == self.pool_table and rid == self.active_record and '复刻状态' in fields:
             self.expected_status = fields['复刻状态']
+            # 执行人可在分析期间变更，使用本次写表前核对过的人员。
+            return live['fields']
 
     def download(self, att, dest: Path):
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -540,19 +546,53 @@ class Runner:
                 prepare_afmuse_story(path, master['story_end'], output)
         return output
 
-    def notify(self, fields, text, owner=False):
-        """完成后私聊执行人；异常兜底发霍振堃。通知失败不影响业务结果。"""
+    def notify(self, fields, text, owner=False, *, mention=False):
+        """私聊执行人，异常兜底发霍振堃。通知失败不影响业务结果。"""
         if self.delivery_only:
             return
         targets = [OWNER_OPEN_ID] if owner else [
-            person.get('id') for person in (fields.get('执行人') or []) if isinstance(person, dict) and person.get('id')]
+            person['id'] for person in (fields.get('执行人') or [])
+            if isinstance(person, dict) and isinstance(person.get('id'), str) and person['id']]
         for open_id in dict.fromkeys(targets):
             try:
+                message = text
+                if mention:
+                    if not re.fullmatch(r'ou_[\w-]+', open_id):
+                        continue
+                    message = f'<at user_id="{open_id}"></at> ' + text.replace('<', '＜')
                 self.fe('POST', 'im/v1/messages', params={'receive_id_type': 'open_id'},
                                  json={'receive_id': open_id, 'msg_type': 'text',
-                                       'content': json.dumps({'text': text}, ensure_ascii=False)})
+                                       'content': json.dumps({'text': message}, ensure_ascii=False)})
             except Exception as error:
                 print('  通知失败', str(error)[:80])
+
+    def notify_reference_input(self, row, live_fields, status):
+        if self.dry or self.delivery_only or self.test_record or self.pool_table != POOL:
+            return
+        rid = row['record_id']
+        try:
+            fields = live_fields if live_fields is not None else row['fields']
+            if not fields.get('执行人'):
+                print('  参考图提醒跳过，未填写执行人', rid, flush=True)
+                return
+            name = text(fields.get('需求名称')) or rid
+            selected = fields.get(ROLE_SELECTION_FIELD)
+            if status == WAITING_FOR_CAST_INPUT:
+                roles = f'选中的 {"、".join(sorted(selected, key=lambda sid: int(sid[1:])))}' if selected else '每个角色'
+                action = f'请按「{CAST_FIELD}」的顺序，为{roles}上传或核对「人物参考图」，每人一张。'
+            else:
+                action = '请查看「执行说明」，补齐或调整「人物参考图」。'
+            config = Path(__file__).resolve().parents[1] / 'config/replica_request_pool.json'
+            url = json.loads(config.read_text())['table_url'] + '&record=' + quote(rid, safe='')
+            message = f'【换人待确认参考图】{name}\n{action}\n确认后将「复刻状态」改为「继续执行」。\n{url}'
+            self.notify(fields, message, mention=True)
+        except Exception as error:
+            print('  参考图提醒失败', rid, type(error).__name__, flush=True)
+
+    def wait_for_cast_input(self, row, request, instruction):
+        live = self.put(self.pool_table, row['record_id'], {
+            CAST_FIELD: request.listing, '复刻状态': WAITING_FOR_CAST_INPUT, '执行说明': f'{request}。{instruction}'})
+        self.notify_reference_input(row, live, WAITING_FOR_CAST_INPUT)
 
     @staticmethod
     def cast_line(self, cast):
@@ -582,7 +622,7 @@ class Runner:
             ordered = [role for role in ordered if role['source_id'] in selected]
         zh = {'male': '男', 'female': '女'}
         if len(portraits) != len(ordered):
-            raise MultiPersonUnsupported(
+            raise ReferenceCorrectionNeeded(
                 f'视频识别出 {len(ordered)} 个角色，需要 {len(ordered)} 张参考图（当前 {len(portraits)} 张），请补齐后改成「继续执行」')
 
         bad = []
@@ -601,12 +641,12 @@ class Runner:
             elif want != got:
                 bad.append(f'第{i}张 {path.name}（{zh.get(got)}）≠ {person["source_id"]} {person.get("source_name") or ""}（{zh.get(want)}）')
         if bad:
-            raise MultiPersonUnsupported(
+            raise ReferenceCorrectionNeeded(
                 '参考图顺序和角色性别对不上，请人工处理：' + '；'.join(bad)
                 + f'。按角色顺序应为：{"、".join(expected)}；调整附件上传顺序后改成「继续执行」')
         if unknown:
             if not allow_unknown_gender:
-                raise MultiPersonUnsupported(
+                raise ReferenceCorrectionNeeded(
                     '无法识别参考图性别：' + '；'.join(unknown)
                     + '。请人工核对参考图及上传顺序，确认正确后把「复刻状态」改成「继续执行」')
             print('  已人工确认继续执行，按上传顺序绑定性别无法识别的参考图：' + '；'.join(unknown), flush=True)
@@ -1863,6 +1903,8 @@ class Runner:
         try:
             selected = list(bind_reference_order(selected, selected, refs))
         except ValueError as error:
+            if isinstance(selected, list) and len(selected) != len(refs):
+                raise ReferenceCorrectionNeeded(str(error)) from error
             raise MultiPersonUnsupported(str(error)) from error
         if self.test_record and not videos:
             raise MultiPersonUnsupported('测试表指定换人需要本行的原视频附件。')
@@ -1986,8 +2028,7 @@ class Runner:
                                        all_swap_api=all_swap_api, **({'product': AFMUSE} if self.product == AFMUSE else {}),
                                        recovery_job=self.recovery_job if self.delivery_only else None)
         except CastInputNeeded as request:
-            self.put(self.pool_table, rid, {CAST_FIELD: request.listing, '复刻状态': WAITING_FOR_CAST_INPUT,
-                                          '执行说明': f'{request}。按人物清单上传选中角色的参考图，再改成「继续执行」。'})
+            self.wait_for_cast_input(row, request, '按人物清单上传选中角色的参考图，再改成「继续执行」。')
             return
         except ValueError as error:
             raise MultiPersonUnsupported(str(error)) from error
@@ -2218,8 +2259,7 @@ class Runner:
                     master, tag, portraits, post=build, languages=langs,
                     allow_unknown_gender=allow_unknown_gender, cast_row=row)
             except CastInputNeeded as review:
-                self.put(self.pool_table, rid, {'复刻状态': WAITING_FOR_CAST_INPUT, CAST_FIELD: review.listing,
-                                     '执行说明': f'{review}。请按「{CAST_FIELD}」的顺序上传参考图，核对后选择「继续执行」。'})
+                self.wait_for_cast_input(row, review, f'请按「{CAST_FIELD}」的顺序上传参考图，核对后选择「继续执行」。')
                 return
             except CastAnalysisEmpty as review:
                 self.put(self.pool_table, rid, {'复刻状态': '需人工处理', CAST_FIELD: None, '执行说明': str(review)})
@@ -2381,12 +2421,14 @@ def execute_row(runner, row, plan=False):
                           'name': text(row['fields'].get('需求名称')), **runner.swap_audit,
                           'traceback': traceback.format_exc(), 'display': fields['执行说明']})
             try:
-                runner.put(runner.pool_table, row['record_id'], fields)
+                live = runner.put(runner.pool_table, row['record_id'], fields)
             except ClaimReadFailed:
                 return 'read_wait'
             except ClaimChanged:
                 return 'superseded'
-            if outcome != 'blocked' and not has_role_selection(row) and not runner.test_record:
+            if outcome == 'blocked' and isinstance(error, ReferenceCorrectionNeeded):
+                runner.notify_reference_input(row, live, fields['复刻状态'])
+            elif outcome != 'blocked' and not has_role_selection(row) and not runner.test_record:
                 runner.notify(row['fields'], f'【换人{fields["复刻状态"]}】{text(row["fields"].get("需求名称"))}\n'
                               + fields['执行说明'], owner=outcome == 'manual')
         return outcome

@@ -11,7 +11,9 @@ from ua_workflows.replica_cli import download_many
 from ua_workflows.replica_recovery import retry_delay
 from ua_workflows.replica_request_pool import record
 from ua_workflows.replica_studio_api import ReplicaError, digest, logo_review_fields, save_private, step_state
-from ua_workflows.replica_products import AFMUSE, afmuse_cta, afmuse_logo_result, prepare_afmuse_story, require_job_product
+from ua_workflows.replica_products import (
+    AFMUSE, afmuse_cta, afmuse_cta_asset, afmuse_logo_result, prepare_afmuse_story, require_job_product,
+)
 from ua_workflows.replica_translation import (
     FULL_VIDEO_TRIM, VOICE_PARTS, translate_voice_many, translate_many, language_state,
     download_translations, video_duration,
@@ -260,19 +262,53 @@ class MainTranslationMixin:
     def _finish_afmuse_translation(self, rid, lang, receipt, seconds, story_seconds):
         from ua_workflows.replica_logo_workflow import PARTIAL_NAME, _compose
 
-        cta, _ = afmuse_cta(self.api, lang, self.state.root / 'cta')
+        asset, default_ids = afmuse_cta_asset(self.api, lang)
         root = self.state.root / 'results' / 'afmuse-translation' / rid
         root.mkdir(parents=True, exist_ok=True)
         output = root / f'{lang}.mp4'
         with tempfile.TemporaryDirectory(dir=root) as folder:
             work = Path(folder)
+            cta_id = asset['id']
+            try:
+                cta, cta_language = afmuse_cta(self.api, lang, self.state.root / 'cta', asset=asset)
+            except ReplicaError as error:
+                if error.code not in {'read_failed', 'unsupported_endpoint', 'authentication_required', 'permission_denied'}:
+                    raise
+                # Use the branded default already included in the authorized
+                # job result only when no localized replacement was selected.
+                if asset.get('language') not in (None, 'en') or cta_id not in default_ids:
+                    raise
+                value = self.state.get(rid)
+                view = afmuse_logo_result(self.api.job(value['job_id']))
+                finish = view['report']['finish']
+                logo = value.get('logo_intermediate') or {}
+                proof = value.get('translation_input_proof') or {}
+                cta_seconds = finish.get('cta_s')
+                cta_language = finish.get('cta_language')
+                cta_id = finish.get('cta_id')
+                if (cta_id not in default_ids or cta_language != 'en'
+                        or proof.get('logo_result_file') != view['result_file']
+                        or proof.get('afmuse_story_seconds') != story_seconds
+                        or finish.get('story_s') != story_seconds
+                        or type(cta_seconds) not in (float, int) or not 0 < cta_seconds < 30
+                        or not logo.get('full_decode_passed') or not logo.get('sha256')
+                        or proof.get('sha256') != logo['sha256']):
+                    raise ReplicaError('invalid_media', '原任务成品没有可核验的 Afmuse 默认片尾') from error
+                logo_file = Path(logo['path']).resolve()
+                if (not logo_file.is_relative_to(self.state.root) or digest(logo_file) != logo['sha256']
+                        or abs(video_duration(logo_file) - story_seconds - cta_seconds) > 0.15):
+                    raise ReplicaError('invalid_media', 'Afmuse 片尾与换 Logo 成品回执不一致') from error
+                cta = prepare_afmuse_story(logo_file, cta_seconds, work / 'cta.mp4', start=story_seconds)
+                if abs(video_duration(cta) - cta_seconds) > 0.15:
+                    raise ReplicaError('invalid_media', '提取的 Afmuse 片尾长度与平台回执不符')
             story = Path(receipt['path'])
             if abs(seconds - story_seconds) > 0.25:
                 story = prepare_afmuse_story(story, story_seconds, work / 'story.mp4')
             result = _compose(story, cta, None, work / 'result.mp4', add_corner=False)
             (work / PARTIAL_NAME).replace(output)
         return {'path': str(output), 'size': result['size'], 'sha256': result['sha256'],
-                'duration_seconds': result['duration_s'], 'full_decode_passed': True}
+                'duration_seconds': result['duration_s'], 'full_decode_passed': True,
+                'cta_id': cta_id, 'cta_language': cta_language}
 
     def deliver_records(self, values):
         for value in values:

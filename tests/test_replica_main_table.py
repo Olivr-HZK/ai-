@@ -1,6 +1,7 @@
 """Offline main-table-only execution; reject every other table/API mutation."""
 import asyncio
 import copy
+import json
 from pathlib import Path
 import tempfile
 import threading
@@ -203,6 +204,113 @@ class MainFixture(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(wait(),8)
 
     def start(self):self.task=asyncio.create_task(self.runner.run_async())
+
+
+class MainProductBranchTests(MainFixture):
+    async def test_same_main_row_triggers_distinct_product_language_admissions(self):
+        class SameTable(Feishu):
+            def listing(self, route):
+                schema = super().listing(route)
+                for index, (key, name) in enumerate(main.AFMUSE_COLUMNS.items()):
+                    field = {'field_name': name, 'field_id': f'fldAfmuse{index}',
+                             'type': TYPES.get(key, 3)}
+                    if key == main.TYPE:
+                        field['property'] = {'options': [{'name': value} for value in main.ACTIONS]}
+                    if key == main.USAGE_RISK:
+                        field['property'] = {'options': [{'name': value} for value in ('高', '中', '低')]}
+                    schema.append(field)
+                return schema
+
+            def call(self, method, route, **kwargs):
+                if route.endswith('/records/search'):
+                    key = kwargs['json']['filter']['conditions'][0]['field_name']
+                    self.calls.append((method, route, copy.deepcopy(kwargs)))
+                    return {'items': [copy.deepcopy(r) for r in self.rows.values() if r['fields'].get(key)]}
+                if method == 'PUT':
+                    self.calls.append((method, route, copy.deepcopy(kwargs)))
+                    self.rows[route.rsplit('/', 1)[-1]]['fields'].update(kwargs['json']['fields'])
+                    return {}
+                return super().call(method, route, **kwargs)
+
+        self.client = SameTable()
+        f = self.client.rows['recMain']['fields']
+        f.update({main.PRODUCT_FIELD: 'afizzy', main.TYPE: ['替换语言'], main.LANGUAGE: ['日语'],
+                  main.AFMUSE_COLUMNS[main.TYPE]: ['替换语言'], main.AFMUSE_COLUMNS[main.LANGUAGE]: ['英语']})
+        template = json.loads(main.CONFIG.read_text())
+        template.update(self.settings)
+        template['afmuse_fields'] = {
+            name: f'fldAfmuse{i}' for i, name in enumerate(main.AFMUSE_COLUMNS.values())}
+        path = self.root/'afmuse-config.json'
+        save_private(path, template)
+        branch_settings = main.config(path)
+        muse_state = main.MainState(self.root/'afmuse', branch_settings)
+        muse_client = main.AfmuseMainTableFeishu(self.client)
+        self.runner.feishu = self.client
+        muse = main.MainRunner(muse_state, branch_settings, api_factory=lambda: API(self.backend),
+                               feishu=muse_client, require_product=True)
+
+        self.runner._admit()
+        muse._admit()
+
+        az, am = self.state.items['recMain'], muse_state.items['recMain']
+        self.assertEqual((az.get('product', 'afizzy'), az['languages']), ('afizzy', ['ja']))
+        self.assertEqual((am['product'], am['languages']), ('afmuse', ['en']))
+        self.assertNotEqual(az['execution_id'], am['execution_id'])
+        self.assertEqual(f[main.EXECUTION], az['execution_id'])
+        self.assertEqual(f[main.AFMUSE_COLUMNS[main.EXECUTION]], am['execution_id'])
+        self.assertTrue(self.runner._eligible('recMain'))
+        self.assertTrue(muse._eligible('recMain'))
+        self.assertEqual([entry[2]['json']['filter']['conditions'][0]['field_name'] for entry in self.client.calls
+                          if entry[1].endswith('/records/search')], [main.TYPE, main.AFMUSE_COLUMNS[main.TYPE]])
+
+    async def test_afmuse_receipts_have_an_independent_scope_and_result_fields(self):
+        branch = {**self.settings, 'afmuse_fields': {
+            name: f'fldAfmuse{i}' for i, name in enumerate(main.AFMUSE_COLUMNS.values())}}
+        with self.assertRaises(ValueError):
+            main.MainState(self.root, branch)
+        client = Mock()
+        client.call.return_value = {}
+        adapter = main.AfmuseMainTableFeishu(client)
+        route = f'bitable/v1/apps/{main.APP}/tables/{main.TABLE}/records/batch_update'
+        payload = {main.RESULT: [{'file_token': 'afmuse-output'}], main.USAGE_RISK: '高风险',
+                   main.MESSAGE: '复查画面'}
+        adapter.call('POST', route, json={'records': [{'record_id': 'recMain', 'fields': payload}]})
+        self.assertEqual(client.call.call_args.kwargs['json']['records'][0]['fields'],
+                         {'Afmuse 成品': [{'file_token': 'afmuse-output'}], 'Afmuse 复刻风险': '高',
+                          'Afmuse 执行说明': '复查画面'})
+        with self.assertRaises(ValueError):
+            adapter.call('PUT', route, json={'fields': {main.SOURCE: []}})
+        self.assertEqual(client.call.call_count, 1)
+
+    async def test_legacy_and_new_afmuse_fields_do_not_claim_the_same_request(self):
+        record = self.client.rows['recMain']
+        record['fields'].update({main.PRODUCT_FIELD: 'afmuse', main.AFMUSE_COLUMNS[main.TYPE]: '替换logo'})
+        self.runner._admit()
+        self.assertNotIn('recMain', self.state.items)
+        self.assertFalse(self.client.rows['recMain']['fields'].get(main.EXECUTION))
+
+        record['fields'][main.EXECUTION] = 'old-afmuse-execution'
+        projected = main.AfmuseMainTableFeishu.row(record)
+        self.assertTrue(projected['fields']['_legacy_afmuse_execution'])
+        self.assertNotIn(main.EXECUTION, projected['fields'])
+        self.runner.settings = {**self.settings, 'afmuse_fields': {
+            name: f'fldAfmuse{i}' for i, name in enumerate(main.AFMUSE_COLUMNS.values())}}
+        self.client.rows['recMain'] = projected
+        self.runner._admit()
+        self.assertNotIn('recMain', self.state.items)
+
+    async def test_branch_indexes_use_pinned_field_ids_and_keep_old_option_values(self):
+        settings = json.loads(main.CONFIG.read_text())
+        settings['afmuse_fields'] = {name: f'fldAfmuse{i}' for i, name in enumerate(main.AFMUSE_COLUMNS.values())}
+        path = self.root/'afmuse-config.json'
+        save_private(path, settings)
+        loaded = main.config(path)
+        self.assertEqual(loaded['fields'][main.RESULT], settings['afmuse_fields']['Afmuse 成品'])
+        self.assertEqual(loaded['trigger_values'], ['替换logo', '替换语言'])
+        settings['afmuse_fields']['Afmuse 成品'] = settings['fields'][main.RESULT]
+        save_private(path, settings)
+        with self.assertRaises(ValueError):
+            main.config(path)
 
 
 class WeeklyListenerTests(MainFixture):

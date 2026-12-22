@@ -301,6 +301,34 @@ class FakeAPI:
 
 
 class ReplicaHTTPTests(unittest.TestCase):
+    def test_switch_product_updates_one_job_and_verifies_it_with_get(self):
+        transport = Mock()
+        transport.request.side_effect = [
+            response({'id': 'job-a', 'product': 'afizzy', 'status': 'analysis_review'}),
+            response({'updated': ['job-a'], 'product': 'afmuse', 'running': [], 'skipped': []}),
+            response({'id': 'job-a', 'product': 'afmuse', 'status': 'analysis_review'}),
+        ]
+        api = ReplicaAPI(transport, expected_account='test-account')
+        api.account, api.csrf = 'test-account', 'test-csrf'
+        self.assertEqual(api.switch_product('job-a', 'afmuse')['product'], 'afmuse')
+        self.assertEqual([c.args[0] for c in transport.request.call_args_list], ['GET', 'PUT', 'GET'])
+        switch = transport.request.call_args_list[1]
+        self.assertEqual(switch.args[1], BASE_URL + '/api/jobs/product')
+        self.assertEqual(switch.kwargs['json'], {'ids': ['job-a'], 'product': 'afmuse'})
+
+    def test_product_switch_cannot_mutate_a_busy_job_or_use_an_unknown_product(self):
+        transport = Mock()
+        transport.request.return_value = response({'id': 'job-a', 'product': 'afizzy', 'status': 'translating'})
+        api = ReplicaAPI(transport)
+        with self.assertRaises(ReplicaError) as invalid:
+            api.switch_product('job-a', 'unknown')
+        self.assertEqual(invalid.exception.code, 'unsupported_action')
+        transport.request.assert_not_called()
+        with self.assertRaises(ReplicaError) as busy:
+            api.switch_product('job-a', 'afmuse')
+        self.assertEqual(busy.exception.code, 'task_busy')
+        self.assertEqual([c.args[0] for c in transport.request.call_args_list], ['GET'])
+
     def test_logo_defaults_always_use_afizzy_brand_name(self):
         transport = Mock()
         transport.request.return_value = response({'logo_replace': {

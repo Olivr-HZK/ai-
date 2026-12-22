@@ -28,6 +28,81 @@ def runner(tmp_path):
     return obj
 
 
+@pytest.mark.parametrize('mode', ['all', 'selected', 'missing', 'mismatch'])
+def test_reference_alert_follows_successful_write_to_latest_assignees(tmp_path, mode):
+    runner = pool.Runner(tmp_path, Mock(), Mock(), {'account_id': 'offline'}, dry=False, selective=True)
+    video = tmp_path / 'source.mp4'
+    video.write_bytes(b'source')
+    fields = {'需求名称': [{'text': '换脸 7<at user_id="all"></at>'}], '需求类型': '替换人物',
+              '需求状态': '已验收', '复刻状态': '未启动', '执行人': [{'id': 'ou_old'}],
+              '原视频': [{'file_token': 'video', 'name': 'source.mp4'}]}
+    if mode in ('selected', 'missing'):
+        fields[pool.ROLE_SELECTION_FIELD] = ['C10', 'C2']
+    if mode == 'selected':
+        fields['人物参考图'] = [{'file_token': key, 'name': key + '.png'} for key in ('a', 'b')]
+    row = {'record_id': 'recAlert7', 'fields': fields}
+    runner.expected_signature = pool.input_signature(row)
+    latest = {**fields, '执行人': [{'id': 'ou_a'}, {'id': 'ou_a'}, {'id': 'all'}, {'id': 'ou_b'}]}
+    runner.download = Mock(return_value=video)
+    runner.duplicate = Mock(return_value=None)
+    request = pool.CastInputNeeded('C2、C10', '需要确认参考图对应关系')
+    runner.swap = Mock(side_effect=request)
+    if mode == 'mismatch':
+        runner.swap.side_effect = lambda *a, **k: runner.map_portraits(members('male'), [video], detected=['female'])
+    submitted = []
+    def fe(method, path, **kwargs):
+        if method == 'PUT':
+            assert not submitted
+            latest.update(kwargs['json']['fields'])
+            return {}
+        assert method == 'POST' and path == 'im/v1/messages'
+        assert kwargs['params'] == {'receive_id_type': 'open_id'}
+        assert latest['复刻状态'] in (pool.WAITING_FOR_CAST_INPUT, '待补充信息')
+        submitted.append(kwargs['json'])
+        if len(submitted) == 1:
+            raise TimeoutError('unknown')
+        return {'message_id': 'om_mock'}
+    runner.fe = fe
+    browser = Mock()
+    browser.authenticate.return_value = {'account_id': 'offline'}
+    with patch.object(pool, 'pool_rows', return_value=[{**row, 'fields': latest}]), \
+         patch.object(pool.ReplicaAPI, 'configured', return_value=browser), \
+         patch.object(pool, 'run_selective_swap', side_effect=request):
+        outcome = pool.execute_row(runner, row)
+    if mode in ('missing', 'mismatch'):
+        assert outcome == 'blocked' and latest['复刻状态'] == '待补充信息'
+        assert '执行说明' in json.loads(submitted[0]['content'])['text']
+    else:
+        assert outcome == 'finished' and latest['复刻状态'] == pool.WAITING_FOR_CAST_INPUT
+        assert latest[pool.CAST_FIELD] == request.listing
+        assert ('C2、C10' if mode == 'selected' else '每个角色') in json.loads(submitted[0]['content'])['text']
+    assert not pool.eligible({**row, 'fields': latest}, selective=True)
+    assert [item['receive_id'] for item in submitted] == ['ou_a', 'ou_b']
+    for item in submitted:
+        message = json.loads(item['content'])['text']
+        assert message.count('<at ') == 1 and f'<at user_id="{item["receive_id"]}">' in message
+        assert '换脸 7' in message and '人物参考图' in message and '继续执行' in message
+        assert f'/base/{pool.APP}?table={pool.POOL}&' in message and message.endswith('&record=recAlert7')
+
+
+@pytest.mark.parametrize('case', ['unassigned', 'test', 'dry', 'delivery', 'stale', 'write_failed'])
+def test_reference_alert_skips_non_production_and_unsuccessful_writes(runner, case):
+    row = {'record_id': 'recWait', 'fields': {'执行人': [] if case == 'unassigned' else [{'id': 'ou_a'}]}}
+    runner.dry = case == 'dry'
+    runner.delivery_only = case == 'delivery'
+    if case == 'test':
+        runner.test_record, runner.pool_table = row['record_id'], pool.TEST_POOL
+    runner.put = Mock(return_value=None)
+    request = pool.CastInputNeeded('C1', '请确认')
+    if case in ('stale', 'write_failed'):
+        runner.put.side_effect = pool.ClaimChanged() if case == 'stale' else TimeoutError()
+        with pytest.raises(type(runner.put.side_effect)):
+            runner.wait_for_cast_input(row, request, '请确认')
+    else:
+        runner.wait_for_cast_input(row, request, '请确认')
+    runner.notify.assert_not_called()
+
+
 def test_server_cast_order_does_not_shift_uploaded_images(runner):
     cast = members('female', 'male', 'male', 'male', 'male')
     paths = [Path(f'{i}.png') for i in range(5)]

@@ -78,10 +78,7 @@ def afmuse_logo_result(job):
     return view
 
 
-def afmuse_cta(api, language, root):
-    from ua_workflows.replica_cli import operation_lock
-    from ua_workflows.replica_logo_workflow import _fetch_asset
-
+def afmuse_cta_asset(api, language):
     settings = api.settings().get('product_settings', {}).get(AFMUSE) or {}
     localized = (settings.get('assembly_defaults_by_language') or {}).get(language) or {}
     fallback = (settings.get('assembly_defaults') or {}).get('cta_clips') or []
@@ -93,6 +90,15 @@ def afmuse_cta(api, language, root):
     asset = asset or next((a for a in candidates if a.get('language') in ('en', None) and a['id'] in fallback), None)
     if not asset or type(asset.get('size_bytes')) is not int or asset['size_bytes'] <= 0:
         raise ReplicaError('invalid_media', '缺少可核验的 Afmuse 片尾')
+    return asset, fallback
+
+
+def afmuse_cta(api, language, root, *, asset=None):
+    from ua_workflows.replica_cli import operation_lock
+    from ua_workflows.replica_logo_workflow import _fetch_asset
+
+    if asset is None:
+        asset, _ = afmuse_cta_asset(api, language)
     path = Path(root) / 'afmuse' / (identifier(asset['id']) + '.mp4')
     with operation_lock(path):
         if not path.is_file() or path.stat().st_size != asset['size_bytes']:
@@ -107,14 +113,14 @@ def afmuse_cta(api, language, root):
     return path, asset.get('language') or 'en'
 
 
-def prepare_afmuse_story(source, seconds, destination):
-    """Cut at the server's recorded story boundary, preserving sound and video."""
+def prepare_afmuse_story(source, seconds, destination, *, start=0):
+    """Cut at the server's recorded boundaries, preserving sound and video."""
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_suffix('.part.mp4')
     try:
         subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-y', '-i', str(source),
-                        '-t', f'{seconds:.6f}', '-map', '0:v:0', '-map', '0:a:0?',
+                        '-ss', f'{start:.6f}', '-t', f'{seconds:.6f}', '-map', '0:v:0', '-map', '0:a:0?',
                         '-c:v', 'libx264', '-preset', 'fast', '-crf', '18', '-c:a', 'aac', str(temporary)],
                        check=True, timeout=300)
         temporary.replace(destination)

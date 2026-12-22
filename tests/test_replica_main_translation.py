@@ -3,15 +3,53 @@ import asyncio
 import copy
 import json
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from test_replica_main_table import MainFixture,row
+from ua_workflows.replica_logo_workflow import PARTIAL_NAME
 from ua_workflows import replica_main_table as main
-from ua_workflows.replica_studio_api import ReplicaError
+from ua_workflows.replica_studio_api import ReplicaError, digest
 from ua_workflows.replica_studio_api import save_private
 
 
 class TranslationTests(MainFixture):
+    async def test_afmuse_reuses_verified_default_cta_when_asset_download_is_unavailable(self):
+        logo = self.root / 'verified-logo.mp4'
+        logo.write_bytes(b'original branded output')
+        translated = self.root / 'ko.mp4'
+        translated.write_bytes(b'translated story')
+        original = {'job_id': 'job-source',
+                    'logo_intermediate': {'path': str(logo), 'full_decode_passed': True, 'sha256': digest(logo)},
+                    'translation_input_proof': {'logo_result_file': 'logo.mp4', 'sha256': digest(logo),
+                                                'afmuse_story_seconds': 8.0}}
+        state = SimpleNamespace(root=self.root, get=lambda record: original)
+        runner = SimpleNamespace(state=state, api=Mock())
+        translation = 'ua_workflows.replica_main_translation'
+        finish_info = {'result_file': 'logo.mp4', 'report': {'finish': {
+            'cta_id': 'builtin_cta_afmuse_cta3', 'story_s': 8.0, 'cta_s': 2.5, 'cta_language': 'en'}}}
+
+        def compose(story, cta, logo, output, *, add_corner):
+            output.with_name(PARTIAL_NAME).write_bytes(b'assembled')
+            return {'duration_s': 10.5, 'size': 9, 'sha256': 'assembled'}
+
+        with (patch(translation + '.afmuse_cta_asset',
+                    return_value=({'id': 'builtin_cta_afmuse_cta', 'language': None},
+                                  ['builtin_cta_afmuse_cta', 'builtin_cta_afmuse_cta3'])),
+              patch(translation + '.afmuse_cta',
+                    side_effect=ReplicaError('authentication_required', 'asset unavailable')),
+              patch(translation + '.afmuse_logo_result', return_value=finish_info),
+              patch(translation + '.video_duration', side_effect=[10.5, 2.5]),
+              patch(translation + '.prepare_afmuse_story') as cut,
+              patch('ua_workflows.replica_logo_workflow._compose', side_effect=compose)):
+            result = main.MainTranslationMixin._finish_afmuse_translation(
+                runner, 'recMain', 'ko', {'path': str(translated)}, 8.0, 8.0)
+        self.assertEqual(result['cta_id'], 'builtin_cta_afmuse_cta3')
+        self.assertEqual(result['cta_language'], 'en')
+        self.assertEqual(Path(result['path']).read_bytes(), b'assembled')
+        self.assertEqual(cut.call_args.args[:2], (logo, 2.5))
+        self.assertEqual(cut.call_args.kwargs, {'start': 8.0})
+
     async def test_policy_preserves_original_attempt_options(self):
         self.translation(('日语',))
         self.runner._admit()

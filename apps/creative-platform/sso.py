@@ -55,8 +55,12 @@ class SSO:
                 raise ValueError("本机回环客户端必须使用PKCE public client")
         elif p.scheme != "https" or self.method != "client_secret_basic":
             raise ValueError("公网必须使用HTTPS和机密客户端")
+        self.realm_members = c.get("access_policy") == "guru_realm_members"
+        if self.realm_members and self.base != "https://imitator.myguru.cn":
+            raise ValueError("Guru realm 成员策略仅用于已授权的 Imitator 站点")
         if (
-            not c.get("admin_subjects")
+            (not self.realm_members and not c.get("admin_subjects"))
+            or not isinstance(c.get("admin_subjects"), list)
             or not isinstance(c.get("allowed_subjects"), list)
             or not set(c["admin_subjects"]) <= set(c["allowed_subjects"])
         ):
@@ -351,7 +355,7 @@ CREATE TABLE IF NOT EXISTS auth_audit(id INTEGER PRIMARY KEY AUTOINCREMENT,event
 
     def create_session(self, x, id_token):
         sub = x["sub"]
-        if sub not in self.config["allowed_subjects"]:
+        if not self.subject_allowed(sub):
             raise Problem("你的Guru账号尚未加入此工作台，请联系管理员", 403)
         role = "admin" if sub in self.config["admin_subjects"] else "member"
         now = time.time()
@@ -430,7 +434,7 @@ CREATE TABLE IF NOT EXISTS auth_audit(id INTEGER PRIMARY KEY AUTOINCREMENT,event
                 "SELECT u.id,u.username,i.subject,i.display_name FROM sessions s JOIN sso_sessions ss ON ss.token=s.token JOIN users u ON u.id=s.user_id JOIN sso_identities i ON i.user_id=u.id WHERE s.token=? AND s.expires>? AND i.issuer=?",
                 (digest(token), time.time(), self.issuer),
             ).fetchone()
-        if not r or r["subject"] not in self.config["allowed_subjects"]:
+        if not r or not self.subject_allowed(r["subject"]):
             return None
         return {
             "id": r["id"],
@@ -441,6 +445,10 @@ CREATE TABLE IF NOT EXISTS auth_audit(id INTEGER PRIMARY KEY AUTOINCREMENT,event
             "auth_provider": "guru_sso",
             "display_name": r["display_name"],
         }
+
+    def subject_allowed(self, subject):
+        return (isinstance(subject, str) and bool(subject)
+                and (self.realm_members or subject in self.config["allowed_subjects"]))
 
     def logout(self, token):
         hint = None
