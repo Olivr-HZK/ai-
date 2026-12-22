@@ -481,6 +481,35 @@ def swap_processes_running(ps):
                or 'replica_pool_watch.py' in line for line in ps.splitlines())
 
 
+def owned_bridge_processes():
+    """Find the dedicated browser broker, excluding command lines that mention it."""
+    command = subprocess.check_output(['ps', '-axo', 'pid=,uid=,args='], text=True, timeout=15)
+    return [(int(match[1]), int(match[2])) for line in command.splitlines()
+            if (match := re.fullmatch(r'\s*(\d+)\s+(\d+)\s+\S*[Pp]ython(?:[0-9.]*)\s+-m\s+'
+                                      r'ua_workflows\.replica_auth_bridge\s*', line))]
+
+
+def stop_owned_bridge():
+    """Stop the existing detached broker only after its launchd job has unloaded."""
+    brokers = owned_bridge_processes()
+    if not brokers:
+        return
+    require(launch_state(BRIDGE) == 'unloaded' and len(brokers) == 1 and brokers[0][1] == os.getuid(),
+            '无法唯一核对待停止的生产认证桥')
+    pid, _ = brokers[0]
+    cwd = subprocess.check_output(['/usr/sbin/lsof', '-a', '-p', str(pid), '-d', 'cwd', '-Fn'],
+                                  text=True, timeout=15).splitlines()
+    sockets = subprocess.check_output(['/usr/sbin/lsof', '-a', '-p', str(pid), '-U', '-Fn'],
+                                      text=True, timeout=15).splitlines()
+    root = ROOTS['daily']
+    suffix = hashlib.sha256(str(root).encode()).hexdigest()[:10]
+    socket_name = f'n/tmp/replica-cli-{os.getuid()}-{suffix}.sock'
+    require(f'n{root}' in cwd and socket_name in sockets and owned_bridge_processes() == brokers,
+            '生产认证桥的目录、套接字或进程归属有变化')
+    os.kill(pid, signal.SIGTERM)
+    wait_for(lambda: not owned_bridge_processes(), '等待认证桥退出超时', 45)
+
+
 class Mini:
     def __init__(self, labels, token, main_unknowns=None):
         self.labels, self.token = labels, token
@@ -544,6 +573,8 @@ class Mini:
             wait_for(lambda: launch_state(label) == 'unloaded', '服务未卸载 '+label)
         # launchd may remove the job before the two service children have exited.
         wait_for(lambda: not swap_processes_running(processes()), '等待换人子进程退出超时', 30)
+        if BRIDGE in self.labels:
+            stop_owned_bridge()
         self.stopped()
 
     def stopped(self):
@@ -560,7 +591,7 @@ class Mini:
                     if label == MAIN and self.main_unknowns is not None:
                         verify_main_pause(folder, read(folder/'progress.json'), self.main_unknowns)
         if BRIDGE in self.labels:
-            require('ua_workflows.replica_auth_bridge' not in ps, '认证桥尚未退出')
+            require(not owned_bridge_processes(), '认证桥尚未退出')
 
     def restore(self):
         errors = []

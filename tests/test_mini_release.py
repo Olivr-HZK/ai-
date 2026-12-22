@@ -216,6 +216,31 @@ def test_main_release_protects_afmuse_only_when_enrolled(monkeypatch, tmp_path):
     assert release.AFMUSE_MAIN not in release.services([('weekly', 'acceptance/embed.py')])
 
 
+def test_release_stops_only_the_detached_bridge_with_its_production_socket(monkeypatch):
+    root = release.ROOTS['daily']
+    uid = release.os.getuid()
+    digest = release.hashlib.sha256(str(root).encode()).hexdigest()[:10]
+    live = [(7236, uid)]
+    stopped = []
+    monkeypatch.setattr(release, 'owned_bridge_processes', lambda: list(live))
+    monkeypatch.setattr(release, 'launch_state', lambda label: 'unloaded')
+    monkeypatch.setattr(release.subprocess, 'check_output',
+                        lambda args, **kwargs: (f'p7236\nfcwd\nn{root}\n' if 'cwd' in args
+                                                else f'p7236\nf7\nn/tmp/replica-cli-{uid}-{digest}.sock\n'))
+
+    def stop(pid, sig):
+        stopped.append((pid, sig))
+        live.clear()
+
+    monkeypatch.setattr(release.os, 'kill', stop)
+    release.stop_owned_bridge()
+    assert stopped == [(7236, release.signal.SIGTERM)]
+    live.extend([(7236, uid), (7237, uid)])
+    with pytest.raises(RuntimeError, match='无法唯一核对'):
+        release.stop_owned_bridge()
+    assert len(stopped) == 1
+
+
 def test_weekly_change_is_only_routed_to_installed_role():
     path = 'ua_workflows/afizzy_weekly.py'
     base, new = {path: b'base'}, {path: b'next'}
