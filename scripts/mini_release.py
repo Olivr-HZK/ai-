@@ -136,6 +136,8 @@ def project(role, original, base, current, promote, retain=()):
     require(set(retain) <= names and not set(retain) & set(promote), f'{role} 保留路径配置无效')
     result = {}
     for n in sorted(names):
+        if role == 'watcher' and n == 'ua_workflows/afmuse-brand.png' and n not in promote:
+            continue  # Previous weekly manifests did not include this product asset.
         value = current.get(n)
         if n in retain:
             if n in original:
