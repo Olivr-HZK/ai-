@@ -425,9 +425,9 @@ def _live_records(client, route, fields, *, day, before, view):
     legacy = '复刻需求类型'
     physical = legacy
     if legacy in fields and route == route_for(MAIN_TABLE):
-        field = client.call('GET', route + '/fields/fldiz88vZA')['field']
+        field, = [entry for entry in client.listing(route + '/fields') if entry.get('field_id') == 'fldiz88vZA']
         physical = field['field_name']
-        if field['field_id'] != 'fldiz88vZA' or physical not in (legacy, 'Afizzy 复刻需求'):
+        if physical not in (legacy, 'Afizzy 复刻需求'):
             raise ValueError('Main-table Replica request field identity changed')
     params = {'field_names': json.dumps([physical if name == legacy else name for name in fields], ensure_ascii=False),
               'page_size': 200,
