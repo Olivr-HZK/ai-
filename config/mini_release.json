@@ -4,6 +4,7 @@
     "daily": {
       "source": "4e0e8b9028bbfb15e6a31f6fba6d608a312a0d5b",
       "promote": [
+        "scripts/replica_supervisor.py",
         "ua_workflows/replica_auth_bridge.py",
         "ua_workflows/replica_main_table.py",
         "ua_workflows/replica_main_translation.py",
@@ -23,6 +24,7 @@
         "ua_workflows/social_chat_plugin_handoff.py"
       ],
       "retain": [
+        "scripts/replica_supervisor.py",
         "ua_workflows/afizzy_feedback.py",
         "ua_workflows/replica_auth_bridge.py",
         "ua_workflows/replica_cli.py",

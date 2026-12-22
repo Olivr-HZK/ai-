@@ -32,6 +32,7 @@ SWAP, TRANSLATE, MAIN, WEEK, BRIDGE, GUARD = (
     'com.oliver.replica-' + s for s in
     ('swap-pool', 'translate-pool', 'watcher', 'weekly-watcher', 'bridge', 'pool-guard'))
 WORKERS = {MAIN: STATE/'data/replica-main-table-worker', WEEK: STATE/'data/replica-weekly-table-worker'}
+AFMUSE_MAIN = 'com.oliver.replica-afmuse-watcher'
 DOMAIN = f'gui/{os.getuid()}'
 PLISTS = Path.home()/'Library/LaunchAgents'
 
@@ -328,7 +329,9 @@ def services(changes):
             if n.startswith(('scripts/replica_supervisor', 'ua_workflows/replica_auth_bridge',
                              'ua_workflows/replica_studio_api', 'ua_workflows/shared/')):
                 labels.update((BRIDGE, WEEK))
-    return [s for s in (SWAP, TRANSLATE, WEEK, MAIN, BRIDGE) if s in labels]
+    if MAIN in labels and AFMUSE_MAIN in WORKERS:
+        labels.add(AFMUSE_MAIN)
+    return [s for s in (SWAP, TRANSLATE, WEEK, MAIN, AFMUSE_MAIN, BRIDGE) if s in labels]
 
 
 def launch_state(label):
@@ -825,6 +828,9 @@ def main():
     for name in ('config', 'skills'):
         require((ROOTS['watcher']/name).resolve(strict=True) == ROOTS['daily']/name, '周监听共享路径变化')
     require((ROOTS['weekly']/'.env').resolve(strict=True) == STATE/'.env', '周采集环境路径变化')
+    if (PLISTS/(AFMUSE_MAIN+'.plist')).exists():
+        read_plist(AFMUSE_MAIN)
+        WORKERS[AFMUSE_MAIN] = STATE/'data/replica-main-table-afmuse-worker'
     STORE.mkdir(exist_ok=True, mode=0o700)
     require(STORE.stat().st_uid == os.getuid() and not STORE.stat().st_mode & 0o077,
             '发布记录目录权限不安全')
