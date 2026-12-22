@@ -19,25 +19,27 @@
     "watcher": {
       "source": "e2c8abc04ebfe9d92bbc5962ddfd5807925d7a8e",
       "promote": [
-        "ua_workflows/afizzy_daily.py",
-        "ua_workflows/social_chat_plugin_review_plan.py",
-        "ua_workflows/social_chat_plugin_handoff.py"
-      ],
-      "retain": [
         "scripts/replica_supervisor.py",
-        "ua_workflows/afizzy_feedback.py",
-        "ua_workflows/replica_auth_bridge.py",
+        "ua_workflows/afmuse-brand.png",
         "ua_workflows/replica_cli.py",
         "ua_workflows/replica_main_fixed_logo.py",
         "ua_workflows/replica_main_images.py",
         "ua_workflows/replica_main_table.py",
         "ua_workflows/replica_main_translation.py",
+        "ua_workflows/replica_products.py",
+        "ua_workflows/replica_request_pool.py",
+        "ua_workflows/social_chat_replica.py",
+        "ua_workflows/afizzy_daily.py",
+        "ua_workflows/social_chat_plugin_review_plan.py",
+        "ua_workflows/social_chat_plugin_handoff.py"
+      ],
+      "retain": [
+        "ua_workflows/afizzy_feedback.py",
+        "ua_workflows/replica_auth_bridge.py",
         "ua_workflows/replica_pool_scheduler.py",
         "ua_workflows/replica_pool_selective.py",
-        "ua_workflows/replica_products.py",
         "ua_workflows/replica_recovery.py",
-        "ua_workflows/replica_studio_api.py",
-        "ua_workflows/social_chat_replica.py"
+        "ua_workflows/replica_studio_api.py"
       ]
     },
     "weekly": {

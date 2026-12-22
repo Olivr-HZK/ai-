@@ -35,6 +35,7 @@ SWAP, TRANSLATE, MAIN, WEEK, BRIDGE, GUARD = (
     ('swap-pool', 'translate-pool', 'watcher', 'weekly-watcher', 'bridge', 'pool-guard'))
 WORKERS = {MAIN: STATE/'data/replica-main-table-worker', WEEK: STATE/'data/replica-weekly-table-worker'}
 AFMUSE_MAIN = 'com.oliver.replica-afmuse-watcher'
+AFMUSE_WEEK = 'com.oliver.replica-weekly-afmuse-watcher'
 DOMAIN = f'gui/{os.getuid()}'
 PLISTS = Path.home()/'Library/LaunchAgents'
 
@@ -108,7 +109,7 @@ def managed(role, name):
     if name == 'ua_workflows/replica_pool_language_append.py':
         return role == 'daily'
     if name == 'ua_workflows/afmuse-brand.png':
-        return role == 'daily'
+        return role in ('daily', 'watcher')
     if name.startswith('ua_workflows/'):
         return name.endswith('.py') and not name.startswith(('ua_workflows/arrow2/', 'ua_workflows/video_enhancer/'))
     if role == 'watcher':
@@ -333,7 +334,9 @@ def services(changes):
                 labels.update((BRIDGE, WEEK))
     if MAIN in labels and AFMUSE_MAIN in WORKERS:
         labels.add(AFMUSE_MAIN)
-    return [s for s in (SWAP, TRANSLATE, WEEK, MAIN, AFMUSE_MAIN, BRIDGE) if s in labels]
+    if WEEK in labels and AFMUSE_WEEK in WORKERS:
+        labels.add(AFMUSE_WEEK)
+    return [s for s in (SWAP, TRANSLATE, WEEK, AFMUSE_WEEK, MAIN, AFMUSE_MAIN, BRIDGE) if s in labels]
 
 
 def launch_state(label):
@@ -574,7 +577,7 @@ class Mini:
         for label in self.labels:
             require(launch_state(label) == 'running', f'服务未运行，保留原状态 {label}')
             plist = read_plist(label)
-            root = ROOTS['watcher' if label == WEEK else 'daily']
+            root = ROOTS['watcher' if label in (WEEK, AFMUSE_WEEK) else 'daily']
             require(plist['Label'] == label and plist['WorkingDirectory'] == str(root)
                     and any(a.startswith(str(root)+'/') for a in plist['ProgramArguments']),
                     f'服务目录变更 {label}')
@@ -928,6 +931,9 @@ def main():
     if (PLISTS/(AFMUSE_MAIN+'.plist')).exists():
         read_plist(AFMUSE_MAIN)
         WORKERS[AFMUSE_MAIN] = STATE/'data/replica-main-table-afmuse-worker'
+    if (PLISTS/(AFMUSE_WEEK+'.plist')).exists():
+        read_plist(AFMUSE_WEEK)
+        WORKERS[AFMUSE_WEEK] = STATE/'data/replica-weekly-table-afmuse-worker'
     STORE.mkdir(exist_ok=True, mode=0o700)
     require(STORE.stat().st_uid == os.getuid() and not STORE.stat().st_mode & 0o077,
             '发布记录目录权限不安全')

@@ -368,6 +368,34 @@ class WeeklyListenerTests(MainFixture):
         with self.assertRaises(ValueError):
             main.MainState(self.state.root, {**self.settings, 'table_id': main.TABLE})
 
+    async def test_weekly_afmuse_claim_cannot_reuse_an_afizzy_result(self):
+        settings = json.loads(main.CONFIG.read_text())
+        settings['table_id'] = main.WEEKLY_TABLE
+        settings['expected_account'] = self.settings['expected_account']
+        settings['afmuse_fields'] = {name: f'fldAfmuse{i}' for i, name in enumerate(main.AFMUSE_COLUMNS.values())}
+        cfg = self.root/'weekly-afmuse-config.json'
+        save_private(cfg, settings)
+        settings = main.config(cfg)
+        state = main.MainState(self.root/'weekly-afmuse', settings)
+        save_private(state.root/'admission-gate.json', {
+            'table_id': main.WEEKLY_TABLE, 'mode': 'pilot', 'pilot': ['recMain'],
+            'hold': [], 'reuse': {'recMain': {'source': 'Afizzy-only receipt'}},
+        })
+        self.client.rows['recMain'] = row(action='替换语言')
+        self.client.rows['recMain']['fields'].update({main.PRODUCT_FIELD: 'afmuse', main.LANGUAGE: ['韩语']})
+        other = row()
+        other['record_id'] = 'recOther'
+        other['fields'][main.PRODUCT_FIELD] = 'afmuse'
+        self.client.rows['recOther'] = other
+        with (patch.object(main.MainRunner, 'validate_destination_fields'),
+              patch.object(API, 'translation_settings', return_value={'available': True, 'enabled': ['ko']})):
+            runner = main.MainRunner(state, settings, api_factory=lambda: API(self.backend),
+                                     feishu=self.client, poll_interval=.01)
+            runner._admit()
+        self.assertEqual(set(state.items), {'recMain'})
+        self.assertEqual((state.items['recMain']['product'], state.items['recMain']['languages']), ('afmuse', ['ko']))
+        self.assertNotIn('weekly_logo_receipt', state.items['recMain'])
+
 
 class MainTests(MainFixture):
     async def test_logo_trigger_waits_for_product_and_clearing_it_holds_original_claim(self):

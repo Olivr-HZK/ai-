@@ -17,7 +17,7 @@ from ua_workflows.replica_studio_api import save_private
 
 
 def main(role):
-    if role not in ('bridge', 'watcher', 'weekly-watcher', 'afmuse-watcher'):
+    if role not in ('bridge', 'watcher', 'weekly-watcher', 'afmuse-watcher', 'weekly-afmuse-watcher'):
         raise ValueError('Unknown service role')
     dep = DATA_DIR / 'deployment'
     run = DATA_DIR / 'replica-main-table-worker'
@@ -25,24 +25,25 @@ def main(role):
     if role == 'weekly-watcher':
         run = DATA_DIR / 'replica-weekly-table-worker'
         setting = dep / 'replica-weekly-table.json'
-        from ua_workflows.replica_main_table import WEEKLY_TABLE, config
-        from ua_workflows.replica_weekly_table import context
+        from ua_workflows.replica_main_table import WEEKLY_TABLE, config, weekly_context
         weekly = config(setting)
         if (weekly.get('watcher_enabled') is not True
-                or (not context(weekly) and weekly['table_id'] != WEEKLY_TABLE)):
+                or (not weekly_context(weekly) and weekly['table_id'] != WEEKLY_TABLE)):
             raise ValueError('Weekly watcher requires independent approved settings')
         shared = json.loads((dep / 'replica-main-table.json').read_text())
         if weekly['expected_account'] != shared.get('expected_account'):
             raise ValueError('Weekly watcher must use the existing authorized bridge account')
-    if role == 'afmuse-watcher':
-        from ua_workflows.replica_main_table import config
-        run = DATA_DIR / 'replica-main-table-afmuse-worker'
-        setting = dep / 'replica-main-table-afmuse.json'
+    if role in ('afmuse-watcher', 'weekly-afmuse-watcher'):
+        from ua_workflows.replica_main_table import TABLE, WEEKLY_TABLE, config
+        purpose = 'weekly' if role == 'weekly-afmuse-watcher' else 'main'
+        run = DATA_DIR / f'replica-{purpose}-table-afmuse-worker'
+        setting = dep / f'replica-{purpose}-table-afmuse.json'
         afmuse = config(setting)
-        shared = json.loads((dep / 'replica-main-table.json').read_text())
+        shared = json.loads((dep / f'replica-{purpose}-table.json').read_text())
         if (afmuse.get('watcher_enabled') is not True or not afmuse.get('afmuse_fields')
+                or afmuse.get('table_id') != (WEEKLY_TABLE if purpose == 'weekly' else TABLE)
                 or afmuse.get('expected_account') != shared.get('expected_account')):
-            raise ValueError('Afmuse requires the main-table account and a dedicated field mapping')
+            raise ValueError('Afmuse requires the original product watcher account and a dedicated field mapping')
     expected = json.loads(setting.read_text()).get('expected_account')
     if not expected:
         raise ValueError('An explicit expected account is required')
@@ -50,7 +51,7 @@ def main(role):
     login_attempted = False
     while True:
         try:
-            if role in ('watcher', 'weekly-watcher', 'afmuse-watcher'):
+            if role != 'bridge':
                 if not (run / 'pause-requested').exists():
                     save_private(status_file, {'phase': 'watching', 'pid': os.getpid(), 'at': time.time()})
                     result = subprocess.run([sys.executable, '-u', '-m', 'ua_workflows.replica_main_table', 'watch',

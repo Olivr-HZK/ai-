@@ -230,6 +230,14 @@ def test_main_release_protects_afmuse_only_when_enrolled(monkeypatch, tmp_path):
     assert release.AFMUSE_MAIN not in release.services([('weekly', 'acceptance/embed.py')])
 
 
+def test_weekly_release_protects_the_enrolled_afmuse_watcher(monkeypatch, tmp_path):
+    change = [('watcher', 'ua_workflows/replica_main_table.py')]
+    assert release.AFMUSE_WEEK not in release.services(change)
+    monkeypatch.setitem(release.WORKERS, release.AFMUSE_WEEK, tmp_path)
+    assert release.AFMUSE_WEEK in release.services(change)
+    assert release.AFMUSE_WEEK not in release.services([('daily', 'ua_workflows/replica_main_table.py')])
+
+
 def test_release_stops_only_the_detached_bridge_with_its_production_socket(monkeypatch):
     root = release.ROOTS['daily']
     uid = release.os.getuid()
