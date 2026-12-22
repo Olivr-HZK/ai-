@@ -3,6 +3,10 @@
   "profiles": {
     "daily": {
       "source": "4e0e8b9028bbfb15e6a31f6fba6d608a312a0d5b",
+      "pinned": {
+        "scripts/replica_supervisor.py": "43b772bcb902f0631069c6d34bd789291318e011",
+        "ua_workflows/replica_main_table.py": "43b772bcb902f0631069c6d34bd789291318e011"
+      },
       "promote": [
         "scripts/replica_supervisor.py",
         "ua_workflows/replica_auth_bridge.py",

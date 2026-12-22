@@ -184,7 +184,13 @@ class Sources:
         base, current = tree(cfg['base']), tree(commit)
         package = {}
         for role, settings in cfg['profiles'].items():
-            package.update(project(role, tree(settings['source']), base, current,
+            role_current = {**current}
+            for name, ref in settings.get('pinned', {}).items():
+                require(managed(role, name), f'{role} 固定文件不在发布范围 {name}')
+                prior = tree(ref)
+                require(name in prior, f'{role} 固定文件不存在 {name}')
+                role_current[name] = prior[name]
+            package.update(project(role, tree(settings['source']), base, role_current,
                                    settings['promote'], settings.get('retain', [])))
         return package
 
