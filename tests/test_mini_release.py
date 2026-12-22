@@ -209,6 +209,19 @@ def test_live_preflight_blocks_processing_and_stale_status(monkeypatch):
         release.idle([release.SWAP])
 
 
+def test_deploy_preflight_waits_for_writes_and_still_rejects_unknown_receipts(monkeypatch):
+    transient = RuntimeError('主表仍在提交、下载或回填，请等待本次请求收尾')
+    blocked = RuntimeError('不能确认主表未知回执处于可保留状态 recBlocked')
+    idle = Mock(side_effect=[transient, blocked])
+    delay = Mock()
+    monkeypatch.setattr(release, 'idle', idle)
+    monkeypatch.setattr(release.time, 'sleep', delay)
+    with pytest.raises(RuntimeError, match='未知回执'):
+        release.Mini([release.MAIN], 'example', idle_timeout=5).preflight()
+    delay.assert_called_once()
+    assert idle.call_count == 2
+
+
 def test_main_release_protects_afmuse_only_when_enrolled(monkeypatch, tmp_path):
     change = [('daily', 'ua_workflows/replica_main_table.py')]
     assert release.AFMUSE_MAIN not in release.services(change)
@@ -355,7 +368,7 @@ def test_commands_from_baseline_through_rollback(fixture, monkeypatch):
     source.package.side_effect = {old['commit']: a, new['commit']: b}.__getitem__
     monkeypatch.setattr(release, 'head', lambda check_remote=False: tip)
     monkeypatch.setattr(release, 'git', Mock())
-    monkeypatch.setattr(release, 'Mini', lambda labels, token, main_unknowns=None: Controller(token))
+    monkeypatch.setattr(release, 'Mini', lambda labels, token, main_unknowns=None, idle_timeout=0: Controller(token))
     monkeypatch.setattr(release, 'launch_state', lambda _: 'running')
     monkeypatch.setattr(release, 'schedule_hashes', lambda: {})
     monkeypatch.setattr(release, 'validate_candidate', Mock())

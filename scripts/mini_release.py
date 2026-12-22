@@ -527,15 +527,36 @@ def remove_inactive_bridge_socket(path, lockfile):
 
 
 class Mini:
-    def __init__(self, labels, token, main_unknowns=None):
+    def __init__(self, labels, token, main_unknowns=None, idle_timeout=0):
         self.labels, self.token = labels, token
         self.main_unknowns = main_unknowns
+        self.idle_timeout = idle_timeout
 
     def marker(self, label):
         return WORKERS[label]/'pause-requested'
 
     def preflight(self):
-        idle(self.labels, self.main_unknowns)
+        deadline = time.monotonic() + self.idle_timeout
+        last_wait = None
+        while True:
+            try:
+                idle(self.labels, self.main_unknowns)
+                break
+            except RuntimeError as error:
+                message = str(error)
+                temporary = message in {
+                    '等待翻译池本轮自然结束',
+                    '换人池在忙或心跳过期',
+                    '主表仍在提交、下载或回填，请等待本次请求收尾',
+                    '主表在途计数正在变化，请重新核对',
+                }
+                remaining = deadline - time.monotonic()
+                if not temporary or remaining <= 0:
+                    raise
+                if message != last_wait:
+                    print(message, file=sys.stderr, flush=True)
+                    last_wait = message
+                time.sleep(min(2, remaining))
         for label in self.labels:
             require(launch_state(label) == 'running', f'服务未运行，保留原状态 {label}')
             plist = read_plist(label)
@@ -791,7 +812,7 @@ def previous_state(source, record):
     return package
 
 
-def execute(action, source, work, main_unknowns=None):
+def execute(action, source, work, main_unknowns=None, idle_timeout=0):
     pending = STORE/'pending.json'
     current = STORE/'current.json'
     if action == 'recover':
@@ -842,11 +863,12 @@ def execute(action, source, work, main_unknowns=None):
         return result
     if action == 'deploy' and old == target:
         return {**result, 'status': 'unchanged'}
+    controller = Mini(labels, '', main_unknowns, idle_timeout)
     if changes:
         for role, name in changes:
             require(path_for(ROOTS, (role, name)).parent.is_dir(),
                     f'目标目录尚未准备 {role}/{name}')
-        Mini(labels, '', main_unknowns).preflight()
+        controller.preflight()
     validate_candidate(source.export(commit), b, work)
     require(head(action == 'deploy') == tip, '验证时 main 发生变化')
     verify(ROOTS, a, keys)
@@ -863,7 +885,8 @@ def execute(action, source, work, main_unknowns=None):
         require(before == schedule_hashes(), '调度发生变化')
         save(STORE/(token+'.json'), {'commit': commit, 'source_files': len(b),
                                      'services': states, 'schedules': before, 'writes': 0})
-    transaction(STORE, ROOTS, a, b, old, target, Mini(labels, token, main_unknowns))
+    controller.token = token
+    transaction(STORE, ROOTS, a, b, old, target, controller)
     return {**result, 'status': 'registered' if not changes else 'rolled_back' if action == 'rollback'
             else 'deployed', 'id': token, 'current': commit}
 
@@ -872,7 +895,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('status', 'check', 'deploy', 'rollback', 'recover'))
     parser.add_argument('--preserve-main-unknowns', type=Path, help='核验并保留主表已隔离的原未知回执')
+    parser.add_argument('--wait-for-idle', type=int, default=0, metavar='SECONDS',
+                        help='部署前等待暂时的在途操作停止，期间不重试任何业务请求')
     args = parser.parse_args()
+    require(0 <= args.wait_for_idle <= 900 and (args.action == 'deploy' or not args.wait_for_idle),
+            '仅部署支持 0 到 900 秒的自然收尾等待')
     os.umask(0o077)
     require(socket.gethostname() == 'GGdeMac-mini.local' and REPO == HOME/'ua-dev' and
             Path(sys.prefix) == REPO/'.venv', '请使用 Mini 的 ~/oliver/ua-dev/scripts/mini-release')
@@ -894,7 +921,8 @@ def main():
         signal.signal(sig, lambda *_: sys.exit(1))
     with lock(STORE/'release.lock', create=True), tempfile.TemporaryDirectory(dir=STORE) as tmp:
         audit = read(args.preserve_main_unknowns) if args.preserve_main_unknowns else None
-        print(json.dumps(execute(args.action, Sources(tmp), Path(tmp), audit), ensure_ascii=False, indent=2))
+        print(json.dumps(execute(args.action, Sources(tmp), Path(tmp), audit, args.wait_for_idle),
+                         ensure_ascii=False, indent=2))
 
 
 if __name__ == '__main__':
