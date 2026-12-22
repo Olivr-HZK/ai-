@@ -4,6 +4,7 @@
     "daily": {
       "source": "4e0e8b9028bbfb15e6a31f6fba6d608a312a0d5b",
       "promote": [
+        "ua_workflows/replica_auth_bridge.py",
         "ua_workflows/replica_main_table.py",
         "ua_workflows/replica_main_translation.py",
         "ua_workflows/replica_studio_api.py",
@@ -23,6 +24,7 @@
       ],
       "retain": [
         "ua_workflows/afizzy_feedback.py",
+        "ua_workflows/replica_auth_bridge.py",
         "ua_workflows/replica_cli.py",
         "ua_workflows/replica_main_fixed_logo.py",
         "ua_workflows/replica_main_images.py",
@@ -52,6 +54,7 @@
       ],
       "retain": [
         "ua_workflows/afizzy_feedback.py",
+        "ua_workflows/replica_auth_bridge.py",
         "ua_workflows/replica_cli.py",
         "ua_workflows/replica_main_fixed_logo.py",
         "ua_workflows/replica_main_images.py",

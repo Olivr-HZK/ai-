@@ -329,9 +329,11 @@ async def serve():
         context.on('close', lambda _: closed.set())
         try:
             try:
-                await broker.dispatch({'action': 'begin_login'})
+                status = await broker.dispatch({'action': 'status'})
+                if not status['authenticated']:
+                    await broker.dispatch({'action': 'begin_login'})
             except Exception:
-                pass  # User can still finish login in the already-opened window.
+                pass  # The supervisor retries the status check if Replica is temporarily unavailable.
             await closed.wait()
         finally:
             server.shutdown()
