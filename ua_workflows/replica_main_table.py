@@ -73,15 +73,16 @@ def config(path=CONFIG):
         raise ValueError('Main-table request destination or type trigger changed')
     if 'afmuse_fields' in v:
         ids = v['afmuse_fields']
-        if (table or v['table_id'] != TABLE or not isinstance(ids, dict) or ids.keys() != set(AFMUSE_COLUMNS.values())
+        if (table or v['table_id'] not in (TABLE, WEEKLY_TABLE) or not isinstance(ids, dict)
+                or ids.keys() != set(AFMUSE_COLUMNS.values())
                 or any(not isinstance(field_id, str) or not re.fullmatch(r'fld[A-Za-z0-9]+', field_id)
                        for field_id in ids.values())
                 or len(set(ids.values())) != len(ids) or set(ids.values()) & set(v['fields'].values())):
             raise ValueError('Afmuse main-table columns must have independent Feishu field IDs')
         v['fields'] = {**v['fields'], **{key: ids[name] for key, name in AFMUSE_COLUMNS.items()}}
     if 'afizzy_named_fields' in v and (v['afizzy_named_fields'] is not True or table or
-                                       v['table_id'] != TABLE or v.get('afmuse_fields')):
-        raise ValueError('Afizzy column mode applies only to the original main-table watcher')
+                                       v['table_id'] not in (TABLE, WEEKLY_TABLE) or v.get('afmuse_fields')):
+        raise ValueError('Afizzy column mode applies only to the original main or weekly watcher')
     return v
 
 
@@ -429,13 +430,11 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
         if not self.settings.get('afizzy_named_fields'):
             return path, {}
         value = daily.load(path)
-        if value.get('table_id') != TABLE or not isinstance(value.get('requests'), dict):
+        if value.get('table_id') != self.table_id or not isinstance(value.get('requests'), dict):
             raise ValueError('Missing Afizzy pre-rename admission protection')
         return path, value['requests']
 
     def _admit(self):
-        if self.stop_requested():
-            return
         self.refresh_feishu()
         table = getattr(self, 'weekly_table', None)
         gate = None
@@ -452,10 +451,8 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
             requested = {row['record_id'] for row in candidates}
             holds = {rid: value for rid, value in protected.items() if rid in requested}
             if holds != protected:
-                save_private(hold_path, {'table_id': TABLE, 'requests': holds})
+                save_private(hold_path, {'table_id': self.table_id, 'requests': holds})
         for candidate in candidates:
-            if self.stop_requested():
-                break
             rid = candidate['record_id']
             if gate is not None and (rid in hold or (gate['mode'] == 'pilot' and rid not in pilot)):
                 continue
@@ -489,7 +486,7 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
                 item = plan(row, week=self.settings if table else None)
                 if table:
                     item['weekly_delivery'] = delivery
-                if gate is not None and rid in gate.get('reuse', {}):
+                if gate is not None and not self.settings.get('afmuse_fields') and rid in gate.get('reuse', {}):
                     binding = gate['reuse'][rid]
                     if (item['action'] != '替换logo' or item.get('media_type', '视频') != '视频'
                             or item['source'] != binding['source']):
@@ -691,8 +688,6 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
         return valid
 
     def _sync_progress(self):
-        if self.stop_requested():
-            return
         names = {'queued': '上传中', 'source_ready': '上传中', 'uploaded': '分析中',
                  'image_processing': '复刻中', 'image_unknown': '需人工处理',
                  'analysis_ready': '复刻中', 'logo_submitting': '复刻中', 'logo_accepted': '复刻中',
@@ -703,8 +698,6 @@ class MainRunner(MainImagesMixin, MainFixedLogoMixin, MainTranslationMixin, Requ
         rows = {r['record_id']: r for r in self.requested_rows()}
         risk_only_writes = 0
         for v in self.state.all():
-            if self.stop_requested():
-                break
             rid = v['record_id']; row = rows.get(rid)
             if row is None:
                 continue
@@ -753,14 +746,19 @@ def main(argv=None):
     p.add_argument('--background', action='store_true')
     args = p.parse_args(argv); settings = config(args.config)
     table = weekly_context(settings)
-    if table or settings['table_id'] == WEEKLY_TABLE:
+    if table:
         default_run = weekly_module().RUNTIME
     elif settings.get('afmuse_fields'):
-        default_run = DATA_DIR / 'replica-main-table-afmuse-worker'
+        default_run = DATA_DIR / ('replica-weekly-table-afmuse-worker' if settings['table_id'] == WEEKLY_TABLE
+                                  else 'replica-main-table-afmuse-worker')
+    elif settings['table_id'] == WEEKLY_TABLE:
+        default_run = DATA_DIR / 'replica-weekly-table-worker'
     else:
         default_run = DATA_DIR / 'replica-main-table-worker'
     args.run_dir = args.run_dir or default_run
-    if settings.get('afmuse_fields') and args.run_dir.resolve() == (DATA_DIR/'replica-main-table-worker').resolve():
+    if settings.get('afmuse_fields') and args.run_dir.resolve() in {
+        (DATA_DIR/'replica-main-table-worker').resolve(), (DATA_DIR/'replica-weekly-table-worker').resolve(),
+    }:
         raise ValueError('Afmuse branch requires an independent runtime directory')
     if table:
         weekly_module().check_runtime(args.run_dir)

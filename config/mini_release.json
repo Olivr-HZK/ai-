@@ -5,7 +5,8 @@
       "source": "4e0e8b9028bbfb15e6a31f6fba6d608a312a0d5b",
       "pinned": {
         "scripts/replica_supervisor.py": "43b772bcb902f0631069c6d34bd789291318e011",
-        "ua_workflows/replica_main_table.py": "43b772bcb902f0631069c6d34bd789291318e011"
+        "ua_workflows/replica_main_table.py": "6e4aec0a6821e0e04cfe7b9bcccc9c09e2e74084",
+        "ua_workflows/replica_request_pool.py": "6e4aec0a6821e0e04cfe7b9bcccc9c09e2e74084"
       },
       "promote": [
         "scripts/replica_supervisor.py",
@@ -17,7 +18,8 @@
         "ua_workflows/social_chat_replica.py",
         "ua_workflows/afizzy_daily.py",
         "ua_workflows/social_chat_plugin_review_plan.py",
-        "skills/social-chat-browser-daily/references/headless-daily.md"
+        "skills/social-chat-browser-daily/references/headless-daily.md",
+        "ua_workflows/replica_request_pool.py"
       ]
     },
     "watcher": {
@@ -44,7 +46,13 @@
         "ua_workflows/replica_pool_selective.py",
         "ua_workflows/replica_recovery.py",
         "ua_workflows/replica_studio_api.py"
-      ]
+      ],
+      "pinned": {
+        "ua_workflows/replica_cli.py": "e5eb485c09c5730c96b1b5256c546d7aaa1fb979",
+        "ua_workflows/replica_main_images.py": "e5eb485c09c5730c96b1b5256c546d7aaa1fb979",
+        "ua_workflows/replica_pipeline.py": "e5eb485c09c5730c96b1b5256c546d7aaa1fb979",
+        "ua_workflows/replica_request_pool.py": "e5eb485c09c5730c96b1b5256c546d7aaa1fb979"
+      }
     },
     "weekly": {
       "source": "bb926c0bae48b9535a5b6eb6263b9bcbe918ade5",
@@ -79,7 +87,11 @@
         "ua_workflows/social_chat_style_tags.py",
         "ua_workflows/social_chat_plugin_review_plan.py",
         "ua_workflows/social_chat_plugin_handoff.py"
-      ]
+      ],
+      "pinned": {
+        "ua_workflows/replica_pipeline.py": "e5eb485c09c5730c96b1b5256c546d7aaa1fb979",
+        "ua_workflows/replica_request_pool.py": "e5eb485c09c5730c96b1b5256c546d7aaa1fb979"
+      }
     }
   }
 }
