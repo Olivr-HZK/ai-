@@ -136,6 +136,90 @@ def test_product_is_bound_to_pool_claim_and_afmuse_cta_cannot_fall_back_to_afizz
     assert fetch.call_args.args[2] == 'afmuse-english'
 
 
+@pytest.mark.parametrize('product', ['afizzy', 'afmuse'])
+@pytest.mark.parametrize('direct', [True, False])
+@pytest.mark.parametrize('selected', [True, False])
+def test_new_swap_uses_original_video_and_replica_product_cta(runner, product, direct, selected):
+    source, portrait, story, cta, final = (runner.dir / name for name in
+        ('source.mp4', 'portrait.png', 'story.mp4', f'{product}-cta.mp4', 'final.mp4'))
+    for path in (source, portrait, story, cta, final):
+        path.write_bytes(path.name.encode())
+    original = {'name': source.name, 'file_token': 'original'}
+    fields = {'需求类型': '替换人物', '产品': product, '原视频': [original] if direct else [],
+              '关联原素材': [] if direct else [{'record_id': 'recSource'}],
+              '人物参考图': [{'name': portrait.name, 'file_token': 'portrait'}]}
+    if selected:
+        fields[pool.ROLE_SELECTION_FIELD] = ['C1']
+    runner.selective = selected
+    runner.expected_source_sha = sha256_file(source)
+    runner.record = Mock(return_value={'竞品素材（图片/视频/Playable）去除男频': [original],
+                                       '复刻母版': [{'file_token': 'old-master'}]})
+    runner.download = Mock(side_effect=lambda attachment, path: {'original': source, 'portrait': portrait}[attachment['file_token']])
+    runner.ensure_master = Mock(side_effect=AssertionError('master is not a swap input'))
+    runner.ensure_afmuse_master = Mock(side_effect=AssertionError('logo is not part of a new swap'))
+    runner.duplicate = Mock(return_value=None)
+    runner.put = Mock()
+    runner.deliver_swap = Mock()
+    runner.cta_for = Mock(side_effect=lambda lang: (runner.dir / f'{runner.product}-cta.mp4', lang))
+    runner.assemble = Mock(return_value=final)
+
+    def all_roles(master, tag, references, *, post, **kwargs):
+        assert master['path'] == source and references == [portrait]
+        assert runner.product == product
+        return 'original-job', story, 3, 'en', post('original-job', story, 3, 'en')
+
+    def selected_roles(api, auth, checkpoint, source_checkpoint, **kwargs):
+        assert kwargs['source'] == source and kwargs['references'] == [portrait]
+        assert kwargs['product'] == product and kwargs['recovery_job'] is None
+        stitched, restored = kwargs['deliver_media']([story], [(0, 3000)], 'en',
+            {'master_sha256': sha256_file(source), 'sha256': sha256_file(source)}, runner.dir)
+        return {'path': str(stitched), 'job_id': 'original-job', 'ticket': 'ticket',
+                'segments': [], 'bgm_restored': restored}
+
+    def stitch(segments, windows, tail, output, **kwargs):
+        assert tail == cta and kwargs['tail_start_ms'] == 0
+        output.write_bytes(final.read_bytes())
+        return output
+
+    runner.swap = Mock(side_effect=all_roles)
+    browser = Mock()
+    browser.authenticate.return_value = runner.auth
+    with patch.object(pool.ReplicaAPI, 'configured', return_value=browser), \
+         patch.object(pool, 'run_selective_swap', side_effect=selected_roles), \
+         patch.object(pool, 'assemble_delivery', side_effect=stitch) as assembler, \
+         patch.object(pool.subprocess, 'run'):
+        runner.run_row({'record_id': 'recNewSwap', 'fields': fields})
+    runner.cta_for.assert_called_once_with('en')
+    if selected:
+        assembler.assert_called_once()
+    else:
+        assert runner.assemble.call_args.args[:2] == (story, cta)
+        assert 'second_start' not in runner.assemble.call_args.kwargs
+    runner.cli.assert_not_called()
+    runner.deliver_swap.assert_called_once()
+
+
+def test_recovered_afmuse_swap_requires_the_previous_master_and_ticket(runner):
+    row = {'record_id': 'recOldSwap', 'fields': {'需求类型': '替换人物', '产品': 'afmuse',
+        '原视频': [{'name': 'source.mp4', 'file_token': 'source'}],
+        '人物参考图': [{'name': 'portrait.png', 'file_token': 'portrait'}]}}
+    source, master = runner.dir / 'source.mp4', runner.dir / 'old-story.mp4'
+    source.write_bytes(b'unmodified source')
+    master.write_bytes(b'old master')
+    tag = row['record_id'][-8:] + '-afmuse'
+    pool.Checkpoint(runner.dir / 'ck' / f'{tag}.json', 'offline').put('video_swaps', 'old-job', {'stage': 'confirmed'})
+    runner.recover_confirmed = True
+    runner.duplicate = Mock(return_value=None)
+    runner.download = Mock(return_value=source)
+    runner.ensure_afmuse_master = Mock(return_value={'path': master})
+    runner.afmuse_story = Mock(return_value=master)
+    runner.media_tag = Mock(return_value=tag)
+    with pytest.raises(pool.MultiPersonUnsupported, match='旧版换人票据不一致'):
+        runner.run_row(row)
+    runner.ensure_afmuse_master.assert_called_once_with(source, existing_only=True)
+    runner.cli.assert_not_called()
+
+
 def test_pool_never_batches_same_video_across_products(runner, tmp_path):
     source = tmp_path / 'source.mp4'
     source.write_bytes(b'same source video')

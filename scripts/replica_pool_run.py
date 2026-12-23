@@ -4,7 +4,7 @@
 - 母版：主表有 `复刻母版` 就直接用，没有就换一次并写回主表。
 - 替换logo：母版就是成品。
 - 替换语言：在母版任务上提交翻译（text+voice、input=original），不重新上传。
-- 替换人物：用母版文件新建任务 → 分析 → 参考图 → 换人 → 接回母版 CTA。
+- 替换人物：用原视频创建 Replica 产品任务 → 分析 → 参考图 → 换人 → 拼接产品 CTA。
 """
 from __future__ import annotations
 
@@ -71,6 +71,7 @@ OWNER_OPEN_ID = 'ou_e94416b8d17116481afde4e229147771'  # 霍振堃：异常兜�
 GENDER_MODEL = None
 PORTRAIT_POLICY = 'upload-order-gender-v1'
 CAST_FIELD = '人物列表与特征'
+ORIGINAL_VIDEO_SWAP = '-original-video'
 
 
 def detect_gender(path):
@@ -440,7 +441,7 @@ class Runner:
         return [{'file_token': token}]
 
     # ---------- 母版 ----------
-    def ensure_master(self, source_id):
+    def ensure_master(self, source_id, *, existing_only=False):
         src = self.record(MAIN, source_id)
         atts = src.get('竞品素材（图片/视频/Playable）去除男频') or []
         if not atts:
@@ -449,7 +450,7 @@ class Runner:
         if self.product == AFMUSE:
             if self.dry:
                 return {'path': None, 'job_id': None, 'story_end': None, 'reused': False}
-            return self.ensure_afmuse_master(self.download(source, self.source_path(source)))
+            return self.ensure_afmuse_master(self.download(source, self.source_path(source)), existing_only=existing_only)
         master_atts = src.get('复刻母版') or []
         job_id = text(src.get('母版任务ID'))
         story_end = src.get('剧情切点')
@@ -459,7 +460,7 @@ class Runner:
             return {'path': path, 'job_id': job_id, 'story_end': story_end, 'reused': True}
         if self.dry:
             return {'path': None, 'job_id': None, 'story_end': None, 'reused': False}
-        if self.delivery_only:
+        if self.delivery_only or existing_only:
             raise MultiPersonUnsupported('旧母版未确认，守护任务不能创建母版')
         src_path = self.download(source, self.source_path(source))
         up = self.cli('upload', str(src_path), '--yes')
@@ -498,7 +499,7 @@ class Runner:
                    and (item.get('identity') or {}).get('product', AFIZZY) == self.product
                    for item in ck.data.get('uploads', {}).values())
 
-    def ensure_afmuse_master(self, source):
+    def ensure_afmuse_master(self, source, *, existing_only=False):
         checkpoint = self.afmuse_master_checkpoint(source)
         root = checkpoint.path.parent
         with self.video_lock('afmuse-master-' + root.name):
@@ -512,14 +513,14 @@ class Runner:
                 if uploads[0].get('stage') == 'uploaded':
                     job, = uploads[0]['ids']
                 else:
-                    if self.delivery_only:
+                    if self.delivery_only or existing_only:
                         raise MultiPersonUnsupported('守护续接不可重提 Afmuse 原件')
                     source = Path(identity['path'])
                     if not source.is_file() or sha256_file(source) != root.name:
                         raise MultiPersonUnsupported('Afmuse 原上传待核对，缺少同字节原文件')
                     job, = self.cli('upload', str(source), '--yes', checkpoint=checkpoint.path)['results'][0]['ids']
             else:
-                if self.delivery_only:
+                if self.delivery_only or existing_only:
                     raise MultiPersonUnsupported('守护续接缺少 Afmuse 母版原上传回执')
                 job, = self.cli('upload', str(source.resolve()), '--yes', checkpoint=checkpoint.path)['results'][0]['ids']
             observed = self.api.job(job)
@@ -527,7 +528,7 @@ class Runner:
             if (observed.get('logo_replace_view') or {}).get('state') != 'replaced':
                 prior = Checkpoint(checkpoint.path, checkpoint.account).get('logos', job)
                 if not prior:
-                    if self.delivery_only:
+                    if self.delivery_only or existing_only:
                         raise MultiPersonUnsupported('守护续接缺少 Afmuse 换 Logo 回执')
                     self.cli('status', job, '--wait-for', 'analysis', '--timeout', '1500', '--interval', '6')
                     self.cli('logo', job, '--yes', checkpoint=checkpoint.path)
@@ -545,6 +546,49 @@ class Runner:
             if not output.exists():
                 prepare_afmuse_story(path, master['story_end'], output)
         return output
+
+    def original_video_attachment(self, videos, links):
+        if len(videos) == 1:
+            return videos[0]
+        if not videos and len(links) == 1:
+            files = self.record(MAIN, links[0]).get('竞品素材（图片/视频/Playable）去除男频') or []
+            return files[0] if files else None
+        return None
+
+    def swap_input(self, videos, links, *, legacy):
+        attachment = self.original_video_attachment(videos, links)
+        if not attachment:
+            raise MultiPersonUnsupported('素材没有原视频附件')
+        source = self.download(attachment, self.source_path(attachment))
+        if self.expected_source_sha and sha256_file(source) != self.expected_source_sha:
+            raise MultiPersonUnsupported('原视频与领取时核验的原件不符')
+        if not legacy:
+            return source
+        if self.product == AFMUSE:
+            return self.afmuse_story(self.ensure_afmuse_master(source, existing_only=True))
+        if not videos:
+            return self.ensure_master(links[0], existing_only=True)['path']
+        return source
+
+    def swap_media_tag(self, legacy_tag, *, selective=False):
+        """Only confirmed pre-change swaps can resume from their old input."""
+        current_tag = legacy_tag + ORIGINAL_VIDEO_SWAP
+        if self.delivery_only:
+            return current_tag if (self.recovery_tag or '').startswith(current_tag) else legacy_tag
+        if self.recover_confirmed:
+            suffix = '' if selective else r'(?:-[0-9a-f]{16}-[0-9a-f]{16})?'
+            files = list((self.dir / 'ck').glob(legacy_tag + '*.json'))
+            if any(path.stem.startswith(current_tag) for path in files):
+                return current_tag
+            for path in files:
+                if re.fullmatch(re.escape(legacy_tag) + suffix, path.stem):
+                    checkpoint = Checkpoint(path, self.auth['account_id'])
+                    if any(entry.get('stage') == 'confirmed' for entry in checkpoint.data.get('video_swaps', {}).values()):
+                        return legacy_tag
+        return current_tag
+
+    def swap_source_key(self, video, tag):
+        return video + '-afmuse' if self.product == AFMUSE and ORIGINAL_VIDEO_SWAP in tag else video
 
     def notify(self, fields, text, owner=False, *, mention=False):
         """私聊执行人，异常兜底发霍振堃。通知失败不影响业务结果。"""
@@ -666,7 +710,7 @@ class Runner:
                 old = Checkpoint(self.dir / 'ck' / (tag + '.json'), self.auth['account_id'])
                 paid = old.data.get('video_swaps') or {}
                 if paid:
-                    job = self.job_state(video).get('job_id')
+                    job = self.job_state(self.swap_source_key(video, tag)).get('job_id')
                     prior = paid.get(job) or {}
                     sources = prior.get('portraits') or {}
                     if not sources or any(not (old.get('portraits', f'{job}:{sid}') or {}).get('identity', {}).get('sha256')
@@ -1424,10 +1468,11 @@ class Runner:
 
     def swap(self, master, tag, portraits, post=None, languages=None, *, allow_unknown_gender=False, cast_row=None):
         """同一视频共用一个任务：第一次分析+换人，之后换参考图并 force_new 重新生成。"""
-        key = hashlib.sha256(Path(master['path']).read_bytes()).hexdigest()[:16]
+        key = self.swap_source_key(sha256_file(Path(master['path']))[:16], tag)
         with self.video_lock(key):
             owned = Checkpoint(self.dir / 'ck' / f'{tag}.json', self.auth['account_id'])
             paid = owned.data.get('video_swaps') or {}
+            resume_job = master.get('resume_job')
             legacy_key = key
             cache = self.job_state(key)
             state = None
@@ -1460,6 +1505,8 @@ class Runner:
             if key != legacy_key:
                 cache = self.job_state(key)
             job = cache.get('job_id')
+            if resume_job and job != resume_job:
+                raise MultiPersonUnsupported('原视频的共享任务与旧版换人票据不一致')
             if paid and job not in paid and (not cast_row or not job):
                 if self.retire_terminal_failed_swap(owned, tag, cast_row=cast_row):
                     paid = owned.data.get('video_swaps') or {}
@@ -1490,6 +1537,8 @@ class Runner:
                 else:
                     raise MultiPersonUnsupported('原生成回执与当前任务不一致，停止恢复，未重新提交')
             if state.get('status') in {'error', 'interrupted'} and not _platform_running(state):
+                if resume_job:
+                    raise self.failed_swap(job, tag, state)
                 if paid and job in paid and not self.adopted_job_id:
                     if self.retire_terminal_failed_swap(owned, tag, cast_row=cast_row,
                                                         current_job=job, current_state=state):
@@ -1824,6 +1873,7 @@ class Runner:
         key = fingerprint(fields)
         if not key[0]:
             return None
+        is_swap = text(fields.get('需求类型')) == '替换人物'
         mine = None if key[0].startswith('video:') else self.source_sig(key[0])
         rows = self.fe('POST', f'bitable/v1/apps/{APP}/tables/{self.pool_table}/records/search',
                                 params={'page_size': 500, 'user_id_type': 'open_id'}, json={}).get('items', [])
@@ -1840,10 +1890,12 @@ class Runner:
             if '完全相同' in text(other.get('执行说明')):
                 continue  # 那条本身也是复制来的，不能当权威结果
             if fingerprint(other) == key and (mine is None or self.source_sig(key[0]) == mine):
-                if self.expected_source_sha:
+                if is_swap:
                     proof = self.delivered_proof(row['record_id'], other['复刻结果'])
-                    if proof.get('portrait_policy') == PORTRAIT_POLICY:
-                        if fields.get('原视频') and proof.get('video') != self.expected_source_sha[:16]:
+                    if ORIGINAL_VIDEO_SWAP not in (proof.get('tag') or ''):
+                        continue
+                    if self.expected_source_sha and proof.get('portrait_policy') == PORTRAIT_POLICY:
+                        if proof.get('video') != self.expected_source_sha[:16]:
                             continue
                         portraits = [self.download(a, self.dir / 'portraits' /
                                      hashlib.sha256(a['file_token'].encode()).hexdigest()[:16] /
@@ -1929,25 +1981,27 @@ class Runner:
         if not self.delivery_only:
             clear_browser_auth_pause(self.dir)
         self.put(self.pool_table, rid, {'复刻状态': '换人中', '执行说明': '已领取，正在核对指定角色与原成品。'})
-        if videos:
-            source = self.download(videos[0], self.source_path(videos[0]))
-            master = self.ensure_afmuse_master(source) if self.product == AFMUSE else None
-        else:
-            master = self.ensure_master(links[0])
-            source = master['path']
-        if self.product == AFMUSE:
-            source = self.afmuse_story(master)
+        signature = input_signature(row)
+        legacy_tag = f'{rid[-8:]}-selection-{identifier(rid)}-{signature}'
+        tag = self.swap_media_tag(legacy_tag, selective=True)
+        legacy = tag == legacy_tag
+        source = self.swap_input(videos, links, legacy=legacy)
         refs = [self.download(att, self.dir / 'portraits' /
                               hashlib.sha256(att['file_token'].encode()).hexdigest() / Path(att['name']).name)
                 for att in refs]
-        signature = input_signature(row)
-        tag = f'{rid[-8:]}-selection-{identifier(rid)}-{signature}'
         checkpoint = Checkpoint(self.dir / 'ck' / f'{tag}.json', authorization['account_id'])
         if self.delivery_only and tag != self.recovery_tag:
             raise MultiPersonUnsupported('已确认票据与指定角色的原输入不符')
-        scope = self.dir / 'selective-sources' / f'{identifier(rid)}-{sha256_file(source)}.json'
+        source_key = self.swap_source_key(sha256_file(source), tag)
+        scope = self.dir / 'selective-sources' / f'{identifier(rid)}-{source_key}.json'
         source_checkpoint = Checkpoint(scope, authorization['account_id'])
         paid = checkpoint.data.get('video_swaps') or {}
+        recovery_job = self.recovery_job if self.delivery_only else None
+        if legacy and not recovery_job:
+            confirmed = [job for job, entry in paid.items() if entry.get('stage') == 'confirmed']
+            if len(confirmed) != 1:
+                raise MultiPersonUnsupported('缺少可唯一归属本行的旧版换人回执')
+            recovery_job = confirmed[0]
         if paid or self.bgm_disabled:
             raw_path = scope.with_name(scope.stem + '-original-audio.json')
             raw = Checkpoint(raw_path, authorization['account_id'])
@@ -2001,7 +2055,7 @@ class Runner:
             return path
 
         def deliver_media(segments, windows, language, uploaded, directory):
-            tail, start = ((source, windows[-1][1]) if videos and self.product == AFIZZY
+            tail, start = ((source, windows[-1][1]) if legacy and videos and self.product == AFIZZY
                            else (self.cta_for(language)[0], 0))
             restore_music = uploaded['master_sha256'] != uploaded['sha256'] and not self.bgm_disabled
             final_path = directory / 'finished.mp4'
@@ -2025,8 +2079,7 @@ class Runner:
                                        source=source, references=refs, prepare_audio=prepare_audio, review=review,
                                        prepare_references=prepare_references, deliver_media=deliver_media,
                                        check_claim=self.check_claim, languages=languages, adoption=self.reuse_evidence,
-                                       all_swap_api=all_swap_api, **({'product': AFMUSE} if self.product == AFMUSE else {}),
-                                       recovery_job=self.recovery_job if self.delivery_only else None)
+                                       all_swap_api=all_swap_api, product=self.product, recovery_job=recovery_job)
         except CastInputNeeded as request:
             self.wait_for_cast_input(row, request, '按人物清单上传选中角色的参考图，再改成「继续执行」。')
             return
@@ -2149,12 +2202,22 @@ class Runner:
         plan = {'需求': name, '类型': kind, '语言': lang, '角色': role,
                 '素材': ('原视频：' + videos[0]['name']) if direct else source_id,
                 '参考图': refs[0]['name'] if refs else ''}
-        if direct:
+        tag = rid[-8:]
+        legacy_swap = False
+        if kind == '替换人物':
+            legacy_tag = tag + ('-afmuse' if self.product == AFMUSE else '')
+            tag = self.swap_media_tag(legacy_tag)
+            legacy_swap = tag == legacy_tag
+            if not self.dry:
+                self.put(self.pool_table, rid, {'复刻状态': '换人中', '执行说明': '已领取，正在按原视频和参考图核对已有成品。'})
+                master = {'path': self.swap_input(videos, links, legacy=legacy_swap)}
+            plan['换人输入'] = '原任务输入' if legacy_swap else '原视频'
+        elif direct:
             if not self.dry:
                 if kind == '替换语言':
                     self.put(self.pool_table, rid, {'复刻状态': '翻译中', '执行说明': '已领取，正在核对原视频和目标语言。'})
                 else:
-                    self.put(self.pool_table, rid, {'复刻状态': '换人中', '执行说明': '已领取，正在按当前原视频和参考图核对已有成品。'})
+                    self.put(self.pool_table, rid, {'复刻状态': '换人中', '执行说明': '已领取，正在核对原视频和已有成品。'})
             source_video = (None if self.dry else
                             self.download(videos[0], self.source_path(videos[0])))
             master = {'path': source_video, 'job_id': None, 'story_end': None, 'reused': False}
@@ -2172,13 +2235,13 @@ class Runner:
         if self.dry:
             print('  [plan]', json.dumps(plan, ensure_ascii=False))
             return
-        self.put(self.pool_table, rid, {'复刻状态': '翻译中' if kind == '替换语言' else ('换人中' if kind == '替换人物' else '已完成')})
-        if direct:
+        if kind != '替换人物':
+            self.put(self.pool_table, rid, {'复刻状态': '翻译中' if kind == '替换语言' else '已完成'})
+        if direct or (kind == '替换人物' and not legacy_swap):
             src_lang = ''
         else:
             src = self.record(MAIN, source_id)
             src_lang = LANG.get(text((src.get('文案语言') or [''])[0]) if isinstance(src.get('文案语言'), list) else text(src.get('文案语言')), '')
-        tag = rid[-8:]
         if kind == '替换logo':
             final, note = master['path'], '母版即成品'
         elif kind == '替换语言':
@@ -2199,9 +2262,6 @@ class Runner:
                 self.finish_pool_translation(row, lang, translation_path, translation)
                 return
         elif kind == '替换人物':
-            if self.product == AFMUSE:
-                master = {**master, 'path': self.afmuse_story(master)}
-                tag += '-afmuse'
             portraits = [self.download(att, self.dir / 'portraits' /
                                       hashlib.sha256(att['file_token'].encode()).hexdigest()[:16] /
                                       Path(att['name']).name) for att in refs]
@@ -2209,6 +2269,13 @@ class Runner:
             ports_sha = hashlib.sha256('|'.join(hashlib.sha256(Path(x).read_bytes()).hexdigest()
                                                 for x in portraits).encode()).hexdigest()[:16]
             tag = self.media_tag(tag, video_sha, ports_sha, portraits)
+            if legacy_swap:
+                checkpoint = Checkpoint(self.dir / 'ck' / f'{tag}.json', self.auth['account_id'])
+                confirmed = [job for job, entry in checkpoint.data.get('video_swaps', {}).items()
+                             if entry.get('stage') == 'confirmed']
+                if len(confirmed) != 1:
+                    raise MultiPersonUnsupported('旧版换人回执与本次原视频或参考图不符')
+                master['resume_job'] = confirmed[0]
             done = self.load_result(tag, video_sha, ports_sha, portraits=portraits,
                                     allow_unknown_gender=allow_unknown_gender)
             if done:
@@ -2239,7 +2306,7 @@ class Runner:
                 finals, notes = [], []
                 for code in dict.fromkeys(targets):
                     if code == base:
-                        if direct and self.product == AFIZZY:
+                        if legacy_swap and direct and self.product == AFIZZY:
                             out = self.assemble(seg, master['path'], f'{tag}-{code}', second_start=story_end)
                             notes.append(f'{code}（片段+原视频片尾）')
                         else:
@@ -2598,13 +2665,7 @@ def prepare_pool_source(row, run_dir, auth):
     fields = row['fields']
     videos = fields.get('原视频') or []
     links = link_ids(fields.get('关联原素材'))
-    if len(videos) == 1:
-        att = videos[0]
-    elif not videos and len(links) == 1:
-        files = runner.record(MAIN, links[0]).get('竞品素材（图片/视频/Playable）去除男频') or []
-        att = files[0] if files else None
-    else:
-        att = None
+    att = runner.original_video_attachment(videos, links)
     if not att:
         return {'video_key': 'invalid-' + row['record_id'], 'source_path': None}
     path = runner.download(att, runner.source_path(att))
@@ -2668,7 +2729,7 @@ def review_changed_claim(reader, row, claim):
         ids = {job for data in row_receipts(reader.dir, rid)
                for job, receipt in data.get('video_swaps', {}).items() if receipt.get('stage') == 'confirmed'}
         old_key = claim.get('video_key', '')[:16]
-        for source_key in (old_key, old_key + '-original-audio'):
+        for source_key in (old_key, old_key + '-original-audio', old_key + '-afmuse', old_key + '-afmuse-original-audio'):
             old_upload = Checkpoint(reader.dir / 'ck' / (source_key + '.json'), reader.auth['account_id'])
             for receipt in old_upload.data.get('uploads', {}).values():
                 if receipt.get('identity', {}).get('path') == claim.get('source_path'):
