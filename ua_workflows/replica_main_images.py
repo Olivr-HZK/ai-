@@ -103,6 +103,7 @@ class MainImagesMixin:
         kwargs['api_factory'] = lambda: DeferredReplica(factory, settings['expected_account'])
         self._video_check_after = 0
         self._video_upload_after = 0
+        self._video_poll_after = 0
         self._last_upload_kind = None
         super().__init__(state, settings, *args, **kwargs)
 
@@ -120,14 +121,26 @@ class MainImagesMixin:
     def _is_image(self, rid):
         return self.state.items[rid].get('engine') == 'videolab'
 
+    def _lane_steps(self):
+        return {**super()._lane_steps(), 'progress': self._progress_once, 'logo_poll': self._poll_logos_once}
+
     def _control_once(self):
+        sync_progress = 'progress' not in self._events
+        with self._guard:
+            self._operations[self._role] = 'scan_requests'
         self._admit()
+        if self.stop_requested():
+            return False
+        with self._guard:
+            self._operations[self._role] = 'reconcile_writes'
         self.reconcile_writes()
         videos = [v for v in self.state.all() if not self._is_image(v['record_id'])
                   and (v['stage'] not in TERMINAL or v['stage'] in UNKNOWN)]
         if videos and self.now() >= self._video_check_after:
             try:
-                result = self._advance_requests()
+                with self._guard:
+                    self._operations[self._role] = 'advance_requests'
+                result = self._advance_requests(sync_progress=sync_progress, poll_logo='logo_poll' not in self._events)
                 self.health.clear('replica_wait')
                 return result
             except ReplicaError as error:
@@ -136,9 +149,38 @@ class MainImagesMixin:
                 # Retain original video checkpoints while the image lane runs.
                 self._video_check_after = self.now() + 60
                 self.health.alert('replica_wait', message='Replica等待恢复；图片仍走Video Lab，不重放视频请求')
-        self._sync_progress()
+        if sync_progress:
+            self._sync_progress()
         self.observe('main_table')
         return True
+
+    def _progress_once(self):
+        with self._guard:
+            self._operations[self._role] = 'sync_progress'
+        self._sync_progress()
+        return False
+
+    def _poll_logos_once(self):
+        if self.now() < self._video_poll_after:
+            return False
+        for value in self.state.all():
+            if self.stop_requested():
+                break
+            if value['stage'] != 'logo_accepted' or self.now() < value.get('poll_check_after', 0):
+                continue
+            with self._claim(value['record_id'], {'logo_accepted'}) as claimed:
+                if claimed is None:
+                    continue
+                try:
+                    self.poll([claimed['record_id']])
+                except ReplicaError as error:
+                    if not self._replica_can_wait(error):
+                        raise
+                    self._video_poll_after = self.now() + max(60, error.retry_after or 0)
+                    self.health.alert('replica_poll_wait', message='Replica 成品状态读取等待恢复')
+                    break
+                self.health.clear('replica_poll_wait')
+        return False
 
     @staticmethod
     def _replica_can_wait(error):

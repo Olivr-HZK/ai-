@@ -184,6 +184,9 @@ class AsyncPipeline:
                 return True
         return False
 
+    def _lane_steps(self):
+        return {'control': self._control_once, 'upload': self._upload_once, 'delivery': self._deliver_once}
+
     def _finished(self):
         with self._guard:
             if self._busy or self._running:
@@ -211,8 +214,7 @@ class AsyncPipeline:
             try:
                 if lane is None:
                     lane = await asyncio.to_thread(self._clone_lane, role)
-                operation = {'upload': lane._upload_once, 'control': lane._control_once,
-                             'delivery': lane._deliver_once}[role]
+                operation = lane._lane_steps()[role]
                 with self._guard:
                     self._running.add(role)
                 try:
@@ -253,7 +255,7 @@ class AsyncPipeline:
 
     async def run_async(self):
         self._loop = asyncio.get_running_loop()
-        self._events = {role: asyncio.Event() for role in ('upload', 'control', 'delivery')}
+        self._events = {role: asyncio.Event() for role in self._lane_steps()}
         self.observe('pipeline')
         # Errors request a stop; gather still waits for all in-flight HTTP work.
         # Cancelling a business POST and then resubmitting would be unsafe.

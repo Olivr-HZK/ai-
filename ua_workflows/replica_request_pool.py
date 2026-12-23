@@ -96,7 +96,7 @@ def fingerprint(fields):
     return hashlib.sha256(json.dumps(values, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def plan_request(row, source, *, allow_missing_date=False, source_field=None):
+def plan_request(row, source, *, allow_missing_date=False):
     f, sf = row['fields'], source['fields']
     links = relation_ids(f.get('关联原素材'))
     if len(links) != 1 or links[0] != source['record_id']:
@@ -111,7 +111,7 @@ def plan_request(row, source, *, allow_missing_date=False, source_field=None):
     origin = f.get('处理来源') or '原素材'
     if origin not in {'原素材', '已有复刻结果'}:
         raise DemandBlocked('处理来源不明确')
-    field = (source_field or daily.load(daily.CONFIG)['feishu']['attachment_field_name']) if origin == '原素材' else '复刻附件'
+    field = daily.load(daily.CONFIG)['feishu']['attachment_field_name'] if origin == '原素材' else '复刻附件'
     files = sf.get(field) or []
     if len(files) != 1:
         raise DemandBlocked('所选处理来源必须有且只有一个明确附件，请先核对原素材')
@@ -286,15 +286,18 @@ class RequestRunner(PipelineRunner):
         self._admit()
         return self._advance_requests()
 
-    def _advance_requests(self):
+    def _advance_requests(self, *, sync_progress=True, poll_logo=True):
         self.api.authenticate()
         self.reconcile_uploads()
         self.reconcile_unknown_logos()
         self.reconcile_writes()
+        poll_stages = {'uploaded', 'logo_submitting'}
+        if poll_logo:
+            poll_stages.add('logo_accepted')
         for value in self.state.all():
             rid = value['record_id']
-            if value['stage'] in {'uploaded', 'logo_accepted', 'logo_submitting'}:
-                with self._claim(rid, {'uploaded', 'logo_accepted', 'logo_submitting'}) as claimed:
+            if value['stage'] in poll_stages:
+                with self._claim(rid, poll_stages) as claimed:
                     if claimed is not None:
                         self.poll([rid])
             with self._claim(rid, {'analysis_ready'}) as claimed:
@@ -313,7 +316,8 @@ class RequestRunner(PipelineRunner):
                     result = self.submit_translation(claimed['job_id'], item)
                     self._translation_receipt(rid, result)
                 self._check_request_submission(rid, result)
-        self._sync_progress()
+        if sync_progress:
+            self._sync_progress()
         self.observe('request_pool')
         return True
 

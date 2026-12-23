@@ -277,6 +277,11 @@ def logo_many(api, ids, checkpoint, *, on_result=None, options=None, require_tri
                 checkpoint.put('logos', job_id, record)
                 results.append({'id': job_id, 'ok': True, 'code': 'accepted', 'receipt': result})
             except Exception as error:
+                if not dispatched and isinstance(error, ReplicaError) and error.code == 'read_failed':
+                    stopped = True
+                    results.append({'id': job_id, **error_result(error), 'code': 'not_submitted',
+                                    'reason': error.code})
+                    continue
                 if record:
                     uncertain = getattr(error, 'code', '') == 'result_unknown' or (dispatched and isinstance(error, OSError))
                     record.update(stage='logo_unknown' if uncertain else 'logo_needs_review',

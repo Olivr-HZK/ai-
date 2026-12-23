@@ -401,9 +401,9 @@ class ReplicaAPI:
                 # Only an explicit server "not processed" contract can make
                 # an upload safe to retry. Generic 5xx remains unknown.
                 raise self.response_error(response, write=True)
-            if response.status_code >= 500 and retry and attempt < 2:
+            if response.status_code >= 500 and retry:
                 hint = retry_after_seconds(response.headers.get('Retry-After'))
-                if hint is not None:
+                if hint is not None or attempt == 2:
                     # Let the scheduler persist the wait instead of sleeping
                     # inside an HTTP call, so pause and other lanes can proceed.
                     raise ReplicaError('read_failed', 'Replica service temporarily unavailable', response.status_code,
