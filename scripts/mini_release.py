@@ -451,7 +451,20 @@ def verify_main_pause(runtime, progress, audit):
             '主表在途计数正在变化，请重新核对')
 
 
-def idle(labels, main_unknowns=None):
+def unclaimed_ready_swap_rows(pool, status):
+    ready = status['ready']
+    require(isinstance(ready, list) and all(isinstance(rid, str) and re.fullmatch(r'rec[a-zA-Z0-9]+', rid)
+                                           for rid in ready), '换人池待领取队列无法核实')
+    for rid in ready:
+        require(not (pool/'scheduler'/'records'/f'{rid}.json').exists()
+                and not (pool/'row-checkpoints'/f'{rid}.json').exists()
+                and not (pool/'deliveries'/rid).exists()
+                and not any((pool/'ck').glob(f'{rid[-8:]}*.json')),
+                f'换人池待领取记录已有领取或业务回执 {rid}')
+    return set(ready)
+
+
+def idle(labels, main_unknowns=None, locked_swap_rows=None):
     now = datetime.now(ZoneInfo('Asia/Shanghai'))
     require(not (150 <= now.hour*60 + now.minute < (510 if now.weekday() == 0 else 390)),
             '临近日采集或周采集调度，请稍后发布')
@@ -462,15 +475,19 @@ def idle(labels, main_unknowns=None):
     if TRANSLATE in labels:
         require(not any('replica_pool_run.py' in line and 'replica-pool-translate' in line
                         for line in ps.splitlines()), '等待翻译池本轮自然结束')
-    status = read(ROOTS['daily']/'data/replica-pool-run/scheduler/status.json')
+    pool = ROOTS['daily']/'data/replica-pool-run'
+    status = read(pool/'scheduler/status.json')
     require(-5 <= time.time() - status['at'] < 90 and
-            all(not status[k] for k in ('active_groups', 'preparing', 'processes', 'ready'))
+            all(not status[k] for k in ('active_groups', 'preparing', 'processes'))
             and not any(status.get(k) for k in ('paused_launch', 'waiting_for_selective_swap')),
             '换人池在忙或心跳过期')
+    ready = unclaimed_ready_swap_rows(pool, status)
+    if locked_swap_rows is not None:
+        require(ready <= locked_swap_rows, '发布期间出现新的待领取换人记录')
     reservations = status.get('reserved') or {}
     for video_key, rid in reservations.items():
         require(isinstance(rid, str) and re.fullmatch(r'rec[a-zA-Z0-9]+', rid), '换人池隔离记录无法核实')
-        record = read(ROOTS['daily']/'data/replica-pool-run/scheduler/records'/f'{rid}.json')
+        record = read(pool/'scheduler'/'records'/f'{rid}.json')
         require(record.get('record_id') == rid and record.get('video_key') == video_key
                 and record.get('phase') == 'quarantined', '换人池有仍可继续执行的保留任务')
     for label in set(labels) & WORKERS.keys():
@@ -556,6 +573,7 @@ class Mini:
         self.labels, self.token = labels, token
         self.main_unknowns = main_unknowns
         self.idle_timeout = idle_timeout
+        self.locked_swap_rows = None
 
     def marker(self, label):
         return WORKERS[label]/'pause-requested'
@@ -565,7 +583,7 @@ class Mini:
         last_wait = None
         while True:
             try:
-                idle(self.labels, self.main_unknowns)
+                idle(self.labels, self.main_unknowns, self.locked_swap_rows)
                 break
             except RuntimeError as error:
                 message = str(error)
@@ -602,7 +620,17 @@ class Mini:
             for path in sorted(daily.glob('20??-??-??/runtime/*.lock')):
                 if path.name in ('task-owner.lock', 'dispatch.lock'):
                     stack.enter_context(lock(path))
-            yield
+            if SWAP in self.labels:
+                pool = ROOTS['daily']/'data/replica-pool-run'
+                ready = unclaimed_ready_swap_rows(pool, read(pool/'scheduler/status.json'))
+                # Use the scheduler's record-lock name while it is still running.
+                for rid in sorted(ready):
+                    stack.enter_context(lock(pool/'locks'/f'record-{sha(rid.encode())}.lock', create=True))
+                self.locked_swap_rows = ready
+            try:
+                yield
+            finally:
+                self.locked_swap_rows = None
 
     @contextmanager
     def write_locks(self):
@@ -627,7 +655,7 @@ class Mini:
                 require(read(WORKERS[label]/'worker.json').get('phase') == 'paused',
                         f'{label} 未确认正常暂停')
             if label == SWAP:
-                idle(self.labels, self.main_unknowns)
+                idle(self.labels, self.main_unknowns, self.locked_swap_rows)
             if label == TRANSLATE:
                 require(not any('replica_pool_run.py' in line and 'replica-pool-translate' in line
                                 for line in processes().splitlines()), '翻译池开始处理新任务')

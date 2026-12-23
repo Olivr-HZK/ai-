@@ -209,6 +209,32 @@ def test_live_preflight_blocks_processing_and_stale_status(monkeypatch):
         release.idle([release.SWAP])
 
 
+def test_ready_swap_rows_can_be_paused_only_before_any_claim_or_receipt(monkeypatch, tmp_path):
+    pool = tmp_path/'data/replica-pool-run'
+    (pool/'scheduler/records').mkdir(parents=True)
+    (pool/'ck').mkdir()
+    rid = 'recUnclaimed'
+    status = dict(at=time.time(), active_groups=[], preparing=[], processes={}, ready=[rid])
+    monkeypatch.setitem(release.ROOTS, 'daily', tmp_path)
+    monkeypatch.setattr(release, 'processes', lambda: '')
+    monkeypatch.setattr(release, 'read', lambda _: status)
+    clock = Mock()
+    clock.now.return_value.hour, clock.now.return_value.minute = 15, 0
+    clock.now.return_value.weekday.return_value = 3
+    monkeypatch.setattr(release, 'datetime', clock)
+    release.idle([release.SWAP], locked_swap_rows={rid})
+    with pytest.raises(RuntimeError, match='新的待领取'):
+        release.idle([release.SWAP], locked_swap_rows=set())
+    claim = pool/'scheduler'/'records'/f'{rid}.json'
+    claim.write_text('{}')
+    with pytest.raises(RuntimeError, match='已有领取或业务回执'):
+        release.idle([release.SWAP], locked_swap_rows={rid})
+    claim.unlink()
+    (pool/'ck'/f'{rid[-8:]}-original-video.json').write_text('{}')
+    with pytest.raises(RuntimeError, match='已有领取或业务回执'):
+        release.idle([release.SWAP], locked_swap_rows={rid})
+
+
 def test_deploy_preflight_waits_for_writes_and_still_rejects_unknown_receipts(monkeypatch):
     transient = RuntimeError('主表仍在提交、下载或回填，请等待本次请求收尾')
     blocked = RuntimeError('不能确认主表未知回执处于可保留状态 recBlocked')
